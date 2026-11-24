@@ -1,0 +1,241 @@
+"""A backup: the infosystem's VMs as one package revision.
+
+Per volume a Cinder snapshot, then a temporary volume from it, Cinder's
+upload-to-image (raw), and the Glance image streamed into the package. The
+agent runs next to the cloud, so the image is read over the local network.
+
+Consistency is recorded, not assumed (§6.6): ``crash`` takes every snapshot
+in one tight loop (``independent-snapshots``); ``quiesced`` powers the VMs
+off, snapshots them and starts them again in boot order (``vm-poweroff``).
+Every temporary snapshot, volume and image is deleted, and a stopped VM
+started again, on every exit path.
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+import time
+from datetime import datetime, timezone
+from typing import Any, Callable, Optional
+
+from waldur_site_agent_drim import package
+from waldur_site_agent_drim.cloud import Cloud
+
+logger = logging.getLogger(__name__)
+
+QUIESCED = "quiesced"
+
+
+class Aborted(Exception):
+    """Waldur asked the operation to stop."""
+
+
+class Precondition(Exception):
+    """The command cannot be executed as given."""
+
+
+def revision_now() -> str:
+    """A revision name from the current time."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
+
+
+class Backup:
+    """One backup run."""
+
+    def __init__(
+        self,
+        command: dict[str, Any],
+        cloud: Cloud,
+        s3: Any,
+        emit: Callable[..., Any],
+        abort_requested: Callable[[], bool],
+        producer_version: str,
+        schema_path: Optional[str] = None,
+    ) -> None:
+        """Prepare a run of ``command``."""
+        self.command = command
+        self.cloud, self.s3, self.emit = cloud, s3, emit
+        self.abort_requested = abort_requested
+        self.producer_version = producer_version
+        self.schema_path = schema_path
+        self.journal: list[str] = []
+        self.started = time.monotonic()
+
+    def log(self, line: str) -> None:
+        """Add a line to the package's ``logs/backup.log``."""
+        self.journal.append(f"{time.monotonic() - self.started:8.1f}s {line}")
+        logger.info(line)
+
+    def check_abort(self) -> None:
+        """Stop if Waldur asked to."""
+        if self.abort_requested():
+            raise Aborted
+
+    def _name(self, component: dict[str, Any], index: int) -> str:
+        return f"drim-{self.command['taskId'][:8]}-{component['name']}-{index}"
+
+    @staticmethod
+    def _vms(manifest: dict[str, Any]) -> list[tuple[dict[str, Any], list[str]]]:
+        """Each VM component with its volume ids in disk order."""
+        result = []
+        for component in manifest["spec"]["components"]:
+            if component.get("type") != "vm":
+                continue
+            source = component.get("source") or {}
+            volumes = source.get("volumes") or []
+            if not volumes:
+                msg = f"{component['name']}: no volumes to capture"
+                raise Precondition(msg)
+            if len(volumes) != len(component["disks"]):
+                msg = f"{component['name']}: the volumes do not match the disks"
+                raise Precondition(msg)
+            result.append((component, [volume["id"] for volume in volumes]))
+        if not result:
+            msg = "the manifest has no VM to capture"
+            raise Precondition(msg)
+        return result
+
+    def run(self) -> dict[str, Any]:  # noqa: C901 — one pass, in order
+        """Capture, upload and describe; returns the ``package-stored`` fields."""
+        manifest = copy.deepcopy(self.command["manifest"])
+        store = self.command["store"]
+        vms = self._vms(manifest)
+        quiesced = any(
+            (c.get("consistency") or {}).get("requested") == QUIESCED for c, _ in vms
+        )
+        writer = package.PackageWriter(
+            self.s3, store["bucket"], manifest["metadata"]["id"], revision_now()
+        )
+        snapshots: list[str] = []
+        volumes: list[str] = []
+        images: list[str] = []
+        stopped: list[tuple[str, int]] = []
+        cloud = self.cloud
+        try:
+            # --- snapshot: all of them together, as close in time as possible
+            self.emit("progress", stage="snapshot", progressPercent=2)
+            if quiesced:
+                for component, _ in vms:
+                    server_id = component["source"]["serverId"]
+                    cloud.stop(server_id)
+                    stopped.append((server_id, component["restore"]["bootOrder"]))
+                    self.log(f"stopped {component['name']}")
+            taken: dict[tuple[str, int], str] = {}
+            first: Optional[float] = None
+            last: Optional[float] = None
+            for component, volume_ids in vms:
+                for index, volume_id in enumerate(volume_ids):
+                    snapshot_id = cloud.snapshot(volume_id, self._name(component, index))
+                    now = time.monotonic()
+                    first = first if first is not None else now
+                    last = now
+                    snapshots.append(snapshot_id)
+                    taken[(component["name"], index)] = snapshot_id
+            for snapshot_id in snapshots:
+                cloud.wait_snapshot(snapshot_id)
+            skew_ms = int(((last or 0) - (first or 0)) * 1000)
+            self.log(f"{len(snapshots)} snapshots, {skew_ms} ms apart at most")
+            for server_id, _ in sorted(stopped, key=lambda s: s[1]):
+                cloud.start(server_id)
+                self.log(f"started {server_id}")
+            stopped.clear()
+            consistency: dict[str, Any] = {
+                "achieved": QUIESCED if quiesced else "crash",
+                "method": "vm-poweroff" if quiesced else "independent-snapshots",
+            }
+            if not quiesced:
+                consistency["skewObservedMs"] = skew_ms
+            for component, _ in vms:
+                component.setdefault("consistency", {}).update(consistency)
+
+            # --- upload: each snapshot through a temporary volume and image
+            total = len(snapshots) or 1
+            done = 0
+            for component, volume_ids in vms:
+                for index, volume_id in enumerate(volume_ids):
+                    self.check_abort()
+                    snapshot_id = taken[(component["name"], index)]
+                    name = self._name(component, index)
+                    temporary = cloud.volume_from_snapshot(snapshot_id, name)
+                    volumes.append(temporary)
+                    image_id = cloud.upload_to_image(temporary, name)
+                    images.append(image_id)
+                    path = f"snapshots/vm/{component['name']}/disk-{index}"
+                    stream = writer.stream(path)
+                    try:
+                        for chunk in cloud.image_chunks(image_id):
+                            stream.write(chunk)
+                        entry = stream.finish()
+                    except BaseException:
+                        stream.abort()
+                        raise
+                    writer.add_streamed(path, entry)
+                    disk = component["disks"][index]
+                    writer.put_json(
+                        f"{path}.meta.json",
+                        {
+                            "role": disk["role"],
+                            "name": disk["name"],
+                            "virtualSizeBytes": entry["uncompressedSizeBytes"],
+                            "format": entry["format"],
+                            "compression": entry["compression"],
+                            "uncompressedSha256": entry["uncompressedSha256"],
+                            "source": {"volumeId": volume_id, "snapshotId": snapshot_id},
+                        },
+                    )
+                    self.log(
+                        f"{path}: {entry['uncompressedSizeBytes']} B raw, "
+                        f"{entry['sizeBytes']} B gzip"
+                    )
+                    done += 1
+                    self.emit(
+                        "progress",
+                        stage="upload",
+                        progressPercent=min(95, 5 + int(90 * done / total)),
+                    )
+                    cloud.delete_image(image_id)
+                    images.remove(image_id)
+                    cloud.delete_volume(temporary)
+                    volumes.remove(temporary)
+
+            self.emit("progress", stage="upload", progressPercent=96)
+            writer.put("logs/backup.log", "\n".join(self.journal).encode() + b"\n", "text/plain")
+            stored = writer.finish(
+                manifest,
+                capture={"mode": "full", "method": "volume-upload-to-image"},
+                producer={
+                    "name": "waldur-site-agent DRIM service",
+                    "version": self.producer_version,
+                },
+                tools={
+                    "waldur-site-agent-drim": self.producer_version,
+                    "export": "cinder upload-to-image (raw), glance image-data",
+                    "compression": "zlib gzip, level 1",
+                },
+                encryption=store.get("encryption") or "none",
+                schema_path=self.schema_path,
+            )
+            stored["consistency"] = {c["name"]: c["consistency"] for c, _ in vms}
+            return stored
+        finally:
+            for server_id, _ in sorted(stopped, key=lambda s: s[1]):
+                try:
+                    cloud.start(server_id)
+                except Exception:
+                    logger.exception("Could not restart %s", server_id)
+            for image_id in images:
+                try:
+                    cloud.delete_image(image_id)
+                except Exception:
+                    logger.exception("Could not delete image %s", image_id)
+            for volume_id in volumes:
+                try:
+                    cloud.delete_volume(volume_id)
+                except Exception:
+                    logger.exception("Could not delete volume %s", volume_id)
+            for snapshot_id in snapshots:
+                try:
+                    cloud.delete_snapshot(snapshot_id)
+                except Exception:
+                    logger.exception("Could not delete snapshot %s", snapshot_id)

@@ -1,0 +1,210 @@
+"""Writing a DRIM package to S3 (packageFormatVersion 2.0.0).
+
+A disk is streamed: each chunk is hashed as read (``uncompressedSha256``),
+gzip-compressed, hashed again as sent (``sha256``) and uploaded in multipart
+parts, so nothing is staged on disk or held whole in memory. Artifact names
+carry no codec; ``index.json`` declares format and compression for each.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import zlib
+from pathlib import Path
+from typing import Any, Optional
+
+import yaml
+
+PACKAGE_FORMAT_VERSION = "2.0.0"
+# S3's minimum part is 5 MiB; larger parts mean fewer requests.
+PART_SIZE = 64 * 1024 * 1024
+
+
+def s3_client(endpoint: str, region: str, access_key: str, secret_key: str, verify: bool) -> Any:
+    """A boto3 client for an S3-compatible store, path-style."""
+    import boto3  # noqa: PLC0415 — only the agent needs it
+    from botocore.config import Config  # noqa: PLC0415
+
+    return boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        region_name=region or "garage",
+        aws_access_key_id=access_key,
+        aws_secret_access_key=secret_key,
+        verify=verify,
+        config=Config(
+            s3={"addressing_style": "path"},
+            signature_version="s3v4",
+            # Stores other than AWS often refuse the default CRC trailers.
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
+            read_timeout=300,
+            retries={"max_attempts": 5, "mode": "standard"},
+        ),
+    )
+
+
+class StreamedArtifact:
+    """One artifact uploaded as gzip through a multipart upload."""
+
+    def __init__(self, client: Any, bucket: str, key: str) -> None:
+        """Open the multipart upload."""
+        self.client, self.bucket, self.key = client, bucket, key
+        self.upload_id = client.create_multipart_upload(
+            Bucket=bucket, Key=key, ContentType="application/gzip"
+        )["UploadId"]
+        # wbits 31: a gzip container, which importers recognise.
+        self.compressor = zlib.compressobj(1, zlib.DEFLATED, 31)
+        self.raw_hash, self.sent_hash = hashlib.sha256(), hashlib.sha256()
+        self.raw_size = self.sent_size = 0
+        self.buffer = bytearray()
+        self.parts: list[dict[str, Any]] = []
+
+    def write(self, chunk: bytes) -> None:
+        """Add raw bytes."""
+        if not chunk:
+            return
+        self.raw_hash.update(chunk)
+        self.raw_size += len(chunk)
+        self._push(self.compressor.compress(chunk))
+
+    def _push(self, data: bytes) -> None:
+        self.buffer += data
+        while len(self.buffer) >= PART_SIZE:
+            self._send(bytes(self.buffer[:PART_SIZE]))
+            del self.buffer[:PART_SIZE]
+
+    def _send(self, data: bytes) -> None:
+        self.sent_hash.update(data)
+        self.sent_size += len(data)
+        number = len(self.parts) + 1
+        etag = self.client.upload_part(
+            Bucket=self.bucket,
+            Key=self.key,
+            UploadId=self.upload_id,
+            PartNumber=number,
+            Body=data,
+        )["ETag"]
+        self.parts.append({"PartNumber": number, "ETag": etag})
+
+    def finish(self) -> dict[str, Any]:
+        """Complete the upload; the artifact's index entry."""
+        self._push(self.compressor.flush())
+        if self.buffer or not self.parts:
+            self._send(bytes(self.buffer))
+            self.buffer.clear()
+        self.client.complete_multipart_upload(
+            Bucket=self.bucket,
+            Key=self.key,
+            UploadId=self.upload_id,
+            MultipartUpload={"Parts": self.parts},
+        )
+        return {
+            "sizeBytes": self.sent_size,
+            "sha256": self.sent_hash.hexdigest(),
+            "format": "raw",
+            "compression": "gzip",
+            "uncompressedSizeBytes": self.raw_size,
+            "uncompressedSha256": self.raw_hash.hexdigest(),
+        }
+
+    def abort(self) -> None:
+        """Drop the parts sent so far."""
+        self.client.abort_multipart_upload(
+            Bucket=self.bucket, Key=self.key, UploadId=self.upload_id
+        )
+
+
+class PackageWriter:
+    """The objects of one revision under ``<infosystem-id>/<revision>/``."""
+
+    def __init__(self, client: Any, bucket: str, infosystem_id: str, revision: str) -> None:
+        """Start an empty revision."""
+        self.client, self.bucket = client, bucket
+        self.revision = revision
+        self.prefix = f"{infosystem_id}/{revision}/"
+        self.artifacts: dict[str, dict[str, Any]] = {}
+
+    def key(self, path: str) -> str:
+        """The object key of a path in the package."""
+        return self.prefix + path
+
+    def stream(self, path: str) -> StreamedArtifact:
+        """A streamed artifact at ``path``; ``add_streamed`` it when done."""
+        return StreamedArtifact(self.client, self.bucket, self.key(path))
+
+    def add_streamed(self, path: str, entry: dict[str, Any]) -> None:
+        """List a finished streamed artifact in the index."""
+        self.artifacts[path] = entry
+
+    def _put_raw(self, path: str, data: bytes, content_type: str) -> None:
+        self.client.put_object(
+            Bucket=self.bucket, Key=self.key(path), Body=data, ContentType=content_type
+        )
+
+    def put(self, path: str, data: bytes, content_type: str) -> None:
+        """A small artifact, uncompressed."""
+        self._put_raw(path, data, content_type)
+        self.artifacts[path] = {
+            "sizeBytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "format": "raw",
+            "compression": "none",
+        }
+
+    def put_json(self, path: str, value: Any) -> None:
+        """A small JSON artifact."""
+        self.put(path, json.dumps(value, indent=2, sort_keys=True).encode(), "application/json")
+
+    def finish(
+        self,
+        manifest: dict[str, Any],
+        capture: dict[str, Any],
+        producer: dict[str, Any],
+        tools: dict[str, Any],
+        encryption: str,
+        schema_path: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Write the manifest, representation information, index and BagIt list.
+
+        Returns what the ``package-stored`` event reports.
+        """
+        self.put(
+            "manifest.yaml",
+            yaml.safe_dump(manifest, sort_keys=False).encode(),
+            "application/yaml",
+        )
+        if schema_path:
+            self.put(
+                "representation-info/drim-schema-v1beta1.json",
+                Path(schema_path).read_bytes(),
+                "application/json",
+            )
+        self.put_json("representation-info/producer.json", producer)
+        self.put_json("representation-info/tool-versions.json", tools)
+        index = {
+            "packageFormatVersion": PACKAGE_FORMAT_VERSION,
+            "revision": self.revision,
+            "infosystemId": manifest["metadata"]["id"],
+            "manifestApiVersion": manifest["apiVersion"],
+            "capture": capture,
+            "encryption": {"mode": encryption},
+            "artifacts": dict(sorted(self.artifacts.items())),
+        }
+        index_bytes = json.dumps(index, indent=2, sort_keys=False).encode()
+        bagit = "".join(
+            f"{entry['sha256']}  {path}\n" for path, entry in sorted(self.artifacts.items())
+        ).encode()
+        self._put_raw("manifest-sha256.txt", bagit, "text/plain")
+        self._put_raw("index.json", index_bytes, "application/json")
+        return {
+            "revision": self.revision,
+            "sizeBytes": sum(a["sizeBytes"] for a in self.artifacts.values())
+            + len(index_bytes)
+            + len(bagit),
+            "indexChecksum": hashlib.sha256(index_bytes).hexdigest(),
+            "packageFormatVersion": PACKAGE_FORMAT_VERSION,
+            "index": index,
+            "capture": capture,
+        }

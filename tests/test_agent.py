@@ -1,0 +1,298 @@
+import gzip
+import hashlib
+import json
+
+import pytest
+import yaml
+
+from waldur_site_agent_drim import agent as agent_module
+from waldur_site_agent_drim import cloud as cloud_module
+from waldur_site_agent_drim.config import AgentConfig, StoreConfig
+
+TASK = "0123456789abcdef0123456789abcdef"
+
+
+def component(name, boot_order, volumes, requested="crash"):
+    return {
+        "name": name,
+        "type": "vm",
+        "disks": [
+            {"name": "root" if i == 0 else f"data-{i - 1}", "role": "system" if i == 0 else "data"}
+            for i in range(len(volumes))
+        ],
+        "source": {
+            "platform": "openstack",
+            "serverId": f"server-{name}",
+            "volumes": [{"id": v, "disk": f"d{i}"} for i, v in enumerate(volumes)],
+        },
+        "restore": {"bootOrder": boot_order},
+        "consistency": {"requested": requested},
+    }
+
+
+def command(requested="crash", operation="backup"):
+    return {
+        "protocolVersion": "1.0",
+        "taskId": TASK,
+        "infosystemId": "sys",
+        "operation": operation,
+        "parameters": {},
+        "state": "running",
+        "store": {
+            "uuid": "st1",
+            "name": "Lab",
+            "endpoint": "http://far:3900",
+            "region": "garage",
+            "bucket": "drim-packages",
+            "encryption": "none",
+        },
+        "manifest": {
+            "apiVersion": "drim.io/v1beta1",
+            "metadata": {"id": "sys"},
+            "spec": {
+                "components": [
+                    component("web-1", 20, ["vol-web"], requested),
+                    component("db-1", 10, ["vol-db-root", "vol-db-data"], requested),
+                ]
+            },
+        },
+    }
+
+
+class FakeWaldur:
+    def __init__(self, operations, command):
+        self.operations = operations
+        self._command = command
+        self.events = []
+        self.abort_after_commands = None
+        self.command_reads = 0
+
+    def pending(self):
+        return self.operations
+
+    def command(self, uuid):
+        self.command_reads += 1
+        result = json.loads(json.dumps(self._command))
+        if self.abort_after_commands and self.command_reads > self.abort_after_commands:
+            result["parameters"]["abortRequested"] = True
+        return result
+
+    def post_event(self, uuid, payload):
+        self.events.append(payload)
+        return {"applied": True}
+
+
+class FakeS3:
+    def __init__(self):
+        self.objects, self.uploads = {}, {}
+        self.endpoint = None
+
+    def create_multipart_upload(self, Bucket, Key, ContentType=None):
+        upload_id = f"u{len(self.uploads)}-{Key}"
+        self.uploads[upload_id] = (Key, {})
+        return {"UploadId": upload_id}
+
+    def upload_part(self, Bucket, Key, UploadId, PartNumber, Body):
+        self.uploads[UploadId][1][PartNumber] = Body
+        return {"ETag": f"e{PartNumber}"}
+
+    def complete_multipart_upload(self, Bucket, Key, UploadId, MultipartUpload):
+        key, parts = self.uploads.pop(UploadId)
+        self.objects[key] = b"".join(parts[n] for n in sorted(parts))
+
+    def abort_multipart_upload(self, Bucket, Key, UploadId):
+        self.uploads.pop(UploadId, None)
+
+    def put_object(self, Bucket, Key, Body, ContentType=None):
+        self.objects[Key] = Body
+
+
+class FakeCloud:
+    def __init__(self, name):
+        self.name = name
+        self.made, self.deleted = [], []
+        self.stopped, self.started = [], []
+        self.fail_download = False
+        self.counter = 0
+
+    def _id(self, kind):
+        self.counter += 1
+        value = f"{kind}-{self.counter}"
+        self.made.append(value)
+        return value
+
+    def snapshot(self, volume_id, name):
+        return self._id("snapshot")
+
+    def wait_snapshot(self, snapshot_id):
+        pass
+
+    def volume_from_snapshot(self, snapshot_id, name):
+        return self._id("volume")
+
+    def upload_to_image(self, volume_id, name):
+        return self._id("image")
+
+    def image_chunks(self, image_id):
+        if self.fail_download:
+            raise RuntimeError("glance went away")
+        yield b"\x00" * 4096
+        yield f"disk of {image_id}".encode()
+
+    def delete_image(self, image_id):
+        self.deleted.append(image_id)
+
+    def delete_volume(self, volume_id):
+        self.deleted.append(volume_id)
+
+    def delete_snapshot(self, snapshot_id):
+        self.deleted.append(snapshot_id)
+
+    def stop(self, server_id):
+        self.stopped.append(server_id)
+
+    def start(self, server_id):
+        self.started.append(server_id)
+
+
+@pytest.fixture
+def setup():
+    config = AgentConfig(
+        waldur_api_url="http://waldur/api/",
+        waldur_api_token="t",
+        stores=[
+            StoreConfig(
+                uuid="st1",
+                bucket="drim-packages",
+                endpoint="http://127.0.0.1:3900",
+                access_key="k",
+                secret_key="s",
+            )
+        ],
+    )
+    s3, clouds, s3_args = FakeS3(), [], []
+
+    def s3_factory(*args):
+        s3_args.append(args)
+        return s3
+
+    def cloud_factory(name):
+        clouds.append(FakeCloud(name))
+        return clouds[-1]
+
+    def make(cmd=None, operations=None):
+        waldur = FakeWaldur(
+            operations if operations is not None else [{"uuid": TASK, "state": "pending", "last_seq": -1}],
+            cmd or command(),
+        )
+        return (
+            agent_module.Agent(config, waldur, cloud_factory, s3_factory),
+            waldur,
+        )
+
+    return make, s3, clouds, s3_args
+
+
+def events(waldur):
+    return [e["event"] for e in waldur.events]
+
+
+def test_a_backup_stores_a_verifiable_package_and_reports_it(setup):
+    make, s3, clouds, s3_args = setup
+    agent, waldur = make()
+    assert agent.poll() == 1
+    assert events(waldur)[:2] == ["accepted", "started"]
+    assert events(waldur)[-2:] == ["package-stored", "completed"]
+    assert [e["seq"] for e in waldur.events] == list(range(len(waldur.events)))
+    assert all(e["taskId"] == TASK for e in waldur.events)
+    # The configured endpoint wins over the one Waldur names.
+    assert s3_args[0][0] == "http://127.0.0.1:3900"
+    stored = waldur.events[-2]
+    prefix = f"sys/{stored['revision']}/"
+    index = json.loads(s3.objects[prefix + "index.json"])
+    assert index == stored["index"]
+    assert stored["indexChecksum"] == hashlib.sha256(s3.objects[prefix + "index.json"]).hexdigest()
+    for path, entry in index["artifacts"].items():
+        data = s3.objects[prefix + path]
+        assert hashlib.sha256(data).hexdigest() == entry["sha256"], path
+        assert len(data) == entry["sizeBytes"], path
+    disk = index["artifacts"]["snapshots/vm/db-1/disk-1"]
+    raw = gzip.decompress(s3.objects[prefix + "snapshots/vm/db-1/disk-1"])
+    assert hashlib.sha256(raw).hexdigest() == disk["uncompressedSha256"]
+    meta = json.loads(s3.objects[prefix + "snapshots/vm/db-1/disk-1.meta.json"])
+    assert meta["source"]["volumeId"] == "vol-db-data"
+    manifest = yaml.safe_load(s3.objects[prefix + "manifest.yaml"])
+    assert manifest["spec"]["components"][0]["consistency"]["method"] == "independent-snapshots"
+    assert stored["consistency"]["db-1"]["achieved"] == "crash"
+    # Three disks: a snapshot, volume and image each, all deleted.
+    cloud = clouds[0]
+    assert cloud.name == "overcloud"
+    assert len(cloud.made) == 9
+    assert sorted(cloud.deleted) == sorted(cloud.made)
+
+
+def test_quiesced_powers_off_and_starts_in_boot_order(setup):
+    make, _, clouds, _ = setup
+    agent, waldur = make(command(requested="quiesced"))
+    agent.poll()
+    assert events(waldur)[-1] == "completed"
+    assert clouds[0].started == ["server-db-1", "server-web-1"]
+    assert waldur.events[-2]["consistency"]["web-1"] == {
+        "requested": "quiesced",
+        "achieved": "quiesced",
+        "method": "vm-poweroff",
+    }
+
+
+def test_temporaries_are_deleted_when_the_capture_fails(setup, monkeypatch):
+    make, s3, clouds, _ = setup
+    monkeypatch.setattr(FakeCloud, "image_chunks", lambda self, image: iter_fail())
+    agent, waldur = make()
+    agent.poll()
+    assert waldur.events[-1] == {**waldur.events[-1], "event": "failed", "reasonCode": "internal-error"}
+    assert sorted(clouds[0].deleted) == sorted(clouds[0].made)
+    assert s3.uploads == {}
+
+
+def iter_fail():
+    raise RuntimeError("glance went away")
+    yield b""  # pragma: no cover
+
+
+def test_an_abort_stops_before_the_next_disk(setup):
+    make, _, clouds, _ = setup
+    agent, waldur = make()
+    waldur.abort_after_commands = 2  # the run's own read, then the first check
+    agent.poll()
+    assert events(waldur)[-1] == "aborted"
+    assert sorted(clouds[0].deleted) == sorted(clouds[0].made)
+
+
+def test_a_store_without_credentials_fails_the_precondition(setup):
+    make, _, clouds, _ = setup
+    cmd = command()
+    cmd["store"] = {**cmd["store"], "uuid": "other", "bucket": "elsewhere"}
+    agent, waldur = make(cmd)
+    agent.poll()
+    assert waldur.events[-1]["reasonCode"] == "precondition-failed"
+    assert clouds == []
+
+
+def test_other_operations_are_refused(setup):
+    make, _, _, _ = setup
+    agent, waldur = make(command(operation="restore"))
+    agent.poll()
+    assert waldur.events[-1]["reasonCode"] == "precondition-failed"
+
+
+def test_an_operation_running_before_a_restart_is_failed(setup):
+    make, _, clouds, _ = setup
+    agent, waldur = make(operations=[{"uuid": TASK, "state": "running", "last_seq": 4}])
+    agent.poll()
+    assert waldur.events == [{**waldur.events[0], "event": "failed", "seq": 5}]
+    assert clouds == []
+
+
+def test_cloud_waits_fail_on_an_error_status():
+    with pytest.raises(RuntimeError):
+        cloud_module.Cloud._wait(lambda: "error", ("available",), 10, "volume v")

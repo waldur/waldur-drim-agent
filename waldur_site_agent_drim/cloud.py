@@ -1,0 +1,132 @@
+"""The OpenStack calls a capture needs, through openstacksdk."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Iterator
+from typing import Any, Callable, Optional
+
+POLL_SECONDS = 3
+SNAPSHOT_TIMEOUT = 30 * 60
+VOLUME_TIMEOUT = 30 * 60
+IMAGE_TIMEOUT = 3 * 60 * 60
+SERVER_TIMEOUT = 15 * 60
+CHUNK_BYTES = 4 * 1024 * 1024
+
+FAILED = ("error", "ERROR", "killed", "deleted")
+
+
+class Cloud:
+    """Snapshots, temporary volumes and images, and servers' power."""
+
+    def __init__(self, cloud: str, connect: Optional[Callable[..., Any]] = None) -> None:
+        """Open a connection to the ``clouds.yaml`` entry ``cloud``."""
+        if connect is None:
+            import openstack  # noqa: PLC0415 — heavy, and only the agent needs it
+
+            connect = openstack.connect
+        self.conn = connect(cloud=cloud)
+
+    @staticmethod
+    def _wait(read: Callable[[], str], wanted: tuple, timeout: int, what: str) -> str:
+        deadline = time.monotonic() + timeout
+        while True:
+            status = read()
+            if status in wanted:
+                return status
+            if status in FAILED:
+                msg = f"{what} went to {status}"
+                raise RuntimeError(msg)
+            if time.monotonic() > deadline:
+                msg = f"{what} still {status}"
+                raise TimeoutError(msg)
+            time.sleep(POLL_SECONDS)
+
+    def snapshot(self, volume_id: str, name: str) -> str:
+        """Start a snapshot of a volume, attached or not."""
+        return self.conn.block_storage.create_snapshot(
+            volume_id=volume_id, name=name, force=True
+        ).id
+
+    def wait_snapshot(self, snapshot_id: str) -> None:
+        """Wait until the snapshot is usable."""
+        self._wait(
+            lambda: self.conn.block_storage.get_snapshot(snapshot_id).status,
+            ("available",),
+            SNAPSHOT_TIMEOUT,
+            f"snapshot {snapshot_id}",
+        )
+
+    def volume_from_snapshot(self, snapshot_id: str, name: str) -> str:
+        """A temporary volume holding the snapshot, once it is available."""
+        snapshot = self.conn.block_storage.get_snapshot(snapshot_id)
+        volume = self.conn.block_storage.create_volume(
+            size=snapshot.size, snapshot_id=snapshot_id, name=name
+        )
+        self.wait_volume(volume.id)
+        return volume.id
+
+    def wait_volume(self, volume_id: str) -> None:
+        """Wait until the volume is available."""
+        self._wait(
+            lambda: self.conn.block_storage.get_volume(volume_id).status,
+            ("available",),
+            VOLUME_TIMEOUT,
+            f"volume {volume_id}",
+        )
+
+    def upload_to_image(self, volume_id: str, name: str) -> str:
+        """Cinder's upload-to-image, raw, waited for until the image is active."""
+        result = self.conn.block_storage.upload_volume_to_image(
+            volume_id,
+            name,
+            force=True,
+            disk_format="raw",
+            container_format="bare",
+        )
+        image_id = result["image_id"]
+        self._wait(
+            lambda: self.conn.image.get_image(image_id).status,
+            ("active",),
+            IMAGE_TIMEOUT,
+            f"image {image_id}",
+        )
+        self.wait_volume(volume_id)
+        return image_id
+
+    def image_chunks(self, image_id: str) -> Iterator[bytes]:
+        """The image's bytes, streamed."""
+        response = self.conn.image.download_image(image_id, stream=True)
+        yield from response.iter_content(chunk_size=CHUNK_BYTES)
+
+    def delete_image(self, image_id: str) -> None:
+        """Delete an image; gone already is fine."""
+        self.conn.image.delete_image(image_id, ignore_missing=True)
+
+    def delete_volume(self, volume_id: str) -> None:
+        """Delete a volume; gone already is fine."""
+        self.conn.block_storage.delete_volume(volume_id, ignore_missing=True)
+
+    def delete_snapshot(self, snapshot_id: str) -> None:
+        """Delete a snapshot; gone already is fine."""
+        self.conn.block_storage.delete_snapshot(snapshot_id, ignore_missing=True)
+
+    def server_status(self, server_id: str) -> str:
+        """The server's status, ``ACTIVE`` or ``SHUTOFF`` among others."""
+        return self.conn.compute.get_server(server_id).status
+
+    def stop(self, server_id: str) -> None:
+        """Power the server off and wait for it."""
+        if self.server_status(server_id) != "SHUTOFF":
+            self.conn.compute.stop_server(server_id)
+        self._wait(
+            lambda: self.server_status(server_id),
+            ("SHUTOFF",),
+            SERVER_TIMEOUT,
+            f"server {server_id}",
+        )
+
+    def start(self, server_id: str) -> None:
+        """Power the server on, unless it is on."""
+        if self.server_status(server_id) == "SHUTOFF":
+            self.conn.compute.start_server(server_id)
