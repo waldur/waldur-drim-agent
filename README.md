@@ -64,19 +64,29 @@ infosystem's volumes and, for `quiesced`, stop and start its servers.
 
 When Cinder keeps volumes in Ceph, the agent can read each snapshot straight
 from the pool instead of copying it through a temporary volume and Glance.
-That is one read instead of three copies, and the parts of a disk that were
-never written cost next to nothing. On the OpenStack path a 10 GiB volume
-takes minutes however little of it holds data.
 
 ```yaml
 rbd:
   pool: volumes
-  # Run once per disk; must write the snapshot's raw bytes to stdout.
-  # {pool}, {image} and {snapshot} are filled in (Cinder names them
-  # volume-<volume id> and snapshot-<snapshot id>).
-  command: [ssh, -o, BatchMode=yes, drim@ceph-client-host,
-            "rbd --id drim export {pool}/{image}@{snapshot} -"]
+  # How to run rbd. The agent appends the export's arguments, for example
+  # export-diff --no-progress volumes/volume-<id>@snapshot-<id> -
+  command: [ssh, -o, BatchMode=yes, drim@ceph-client-host, "rbd --id drim"]
+  mode: diff            # default; or: export
 ```
+
+- **`mode: diff`** (the default) runs `rbd export-diff` from zero, which
+  writes only the extents that hold data. The agent rebuilds the raw disk by
+  filling the gaps with zeros, so the artifact is byte-identical to
+  `rbd export` of the same snapshot and a restore needs nothing Ceph-specific.
+  Verified on RHOSP 17.1 with external Ceph: the same SHA-256 for a 10 GiB
+  root volume, with 1.67 GB crossing the network instead of 10.7 GB.
+- **`mode: export`** runs `rbd export`, which sends the whole provisioned
+  size, zeros included.
+
+Compared with the OpenStack path, that is one read instead of three copies.
+On the same lab a 10 GiB disk took about 6 minutes through Glance and about
+2 minutes through `rbd export`. `export-diff` cuts what crosses the network
+by about 85% more.
 
 The command can run `rbd` where the agent runs, or on any host that reaches
 the Ceph monitors and OSDs. On a TripleO overcloud the director usually does

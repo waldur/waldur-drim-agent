@@ -114,7 +114,7 @@ class Agent:
                 lambda: bool(self.api.command(uuid)["parameters"].get("abortRequested")),
                 producer_version(),
                 self.config.schema_path,
-                RbdReader(self.config.rbd.pool, self.config.rbd.command)
+                RbdReader(self.config.rbd.pool, self.config.rbd.command, self.config.rbd.mode)
                 if self.config.rbd
                 else None,
             ).run()

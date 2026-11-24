@@ -255,7 +255,11 @@ class Backup:
                 manifest,
                 capture={
                     "mode": "full",
-                    "method": "rbd-export" if self.rbd else "volume-upload-to-image",
+                    "method": (
+                        f"rbd-{'export-diff' if self.rbd.mode == 'diff' else 'export'}"
+                        if self.rbd
+                        else "volume-upload-to-image"
+                    ),
                 },
                 producer={
                     "name": "waldur-site-agent DRIM service",
@@ -263,9 +267,13 @@ class Backup:
                 },
                 tools={
                     "waldur-site-agent-drim": self.producer_version,
-                    "export": "rbd export of the cinder snapshot"
-                    if self.rbd
-                    else "cinder upload-to-image (raw), glance image-data",
+                    "export": (
+                        "rbd export-diff from zero of the cinder snapshot, rebuilt as raw"
+                        if self.rbd and self.rbd.mode == "diff"
+                        else "rbd export of the cinder snapshot"
+                        if self.rbd
+                        else "cinder upload-to-image (raw), glance image-data"
+                    ),
                     "compression": "zlib gzip, level 1",
                 },
                 encryption=store.get("encryption") or "none",

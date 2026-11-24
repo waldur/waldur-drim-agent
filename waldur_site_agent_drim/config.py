@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 import yaml
 from pydantic import BaseModel, Field
@@ -35,11 +35,12 @@ class OpenStackConfig(BaseModel):
 class RbdConfig(BaseModel):
     """Reading Cinder snapshots straight from Ceph RBD, the fast path.
 
-    ``command`` is run once per disk and must write the snapshot's raw bytes
-    to stdout. Its arguments may use ``{pool}``, ``{image}`` and
-    ``{snapshot}``: Cinder's RBD driver names them ``volume-<volume id>`` and
-    ``snapshot-<snapshot id>``. It can run ``rbd`` locally, or on a host that
-    reaches Ceph, over SSH.
+    ``command`` is how to run ``rbd``: ``[rbd, --id, drim]`` where the agent
+    runs, or over SSH on a host that reaches Ceph. The agent appends
+    ``export-diff --no-progress <pool>/volume-<id>@snapshot-<id> -``
+    (``mode: diff``, the default: only allocated data moves, the raw disk is
+    rebuilt next to the store) or ``export …`` (``mode: export``). Cinder's
+    RBD driver names images and snapshots that way.
 
     The Ceph account it uses MUST be read-only: ``mon 'profile rbd'`` and
     ``osd 'profile rbd-read-only pool=<pool>'``. A backup only reads; an
@@ -50,6 +51,7 @@ class RbdConfig(BaseModel):
 
     pool: str = "volumes"
     command: list[str]
+    mode: Literal["diff", "export"] = "diff"
 
 
 class AgentConfig(BaseModel):

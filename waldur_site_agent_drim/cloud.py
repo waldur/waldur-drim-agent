@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 import time
 from collections.abc import Iterator
 from typing import Any, Callable, Optional
+
+from waldur_site_agent_drim import rbddiff
 
 POLL_SECONDS = 3
 SNAPSHOT_TIMEOUT = 30 * 60
@@ -138,41 +141,66 @@ class Cloud:
 
 
 class RbdReader:
-    """Reads a Cinder snapshot from Ceph by running the configured command."""
+    """Reads a Cinder snapshot from Ceph by running ``rbd``.
+
+    ``command`` is how to run ``rbd``, locally or over SSH on a host that
+    reaches Ceph; the export's arguments are appended. ``mode`` ``diff``
+    (the default) runs ``export-diff`` from zero and rebuilds the raw disk
+    here (see ``rbddiff``), moving only allocated data; ``export`` moves the
+    whole provisioned size.
+    """
 
     def __init__(
-        self, pool: str, command: list[str], popen: Optional[Callable[..., Any]] = None
+        self,
+        pool: str,
+        command: list[str],
+        mode: str = "diff",
+        popen: Optional[Callable[..., Any]] = None,
     ) -> None:
-        """Keep the command template; ``popen`` is for tests."""
-        self.pool, self.command = pool, command
+        """Keep the command; ``popen`` is for tests."""
+        self.pool, self.command, self.mode = pool, command, mode
         self.popen = popen or subprocess.Popen
+
+    def argv(self, volume_id: str, snapshot_id: str) -> list[str]:
+        """The full command for one snapshot."""
+        spec = f"{self.pool}/volume-{volume_id}@snapshot-{snapshot_id}"
+        verb = "export-diff" if self.mode == "diff" else "export"
+        return [*self.command, verb, "--no-progress", spec, "-"]
 
     def chunks(self, volume_id: str, snapshot_id: str) -> Iterator[bytes]:
         """The snapshot's raw bytes; raises if the command fails."""
-        values = {
-            "pool": self.pool,
-            "image": f"volume-{volume_id}",
-            "snapshot": f"snapshot-{snapshot_id}",
-        }
-        argv = [part.format(**values) for part in self.command]
+        argv = self.argv(volume_id, snapshot_id)
         process = self.popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         stdout, stderr = process.stdout, process.stderr
         if stdout is None or stderr is None:
             msg = "the rbd command has no pipes"
             raise RuntimeError(msg)
+        # Drained alongside, so a chatty rbd never blocks on a full pipe.
+        errors: list[bytes] = []
+        drain = threading.Thread(target=lambda: errors.append(stderr.read()), daemon=True)
+        drain.start()
         try:
-            while True:
-                chunk = stdout.read(CHUNK_BYTES)
-                if not chunk:
-                    break
-                yield chunk
+            if self.mode == "diff":
+                yield from rbddiff.raw_chunks(stdout)
+                # Anything after the end record is not ours to ignore.
+                if stdout.read(1):
+                    msg = "data after the end of the diff stream"
+                    raise rbddiff.DiffFormatError(msg)
+            else:
+                while True:
+                    chunk = stdout.read(CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    yield chunk
         except BaseException:
             process.kill()
             raise
         finally:
             stdout.close()
-        errors = stderr.read().decode(errors="replace")[-2000:]
+        code = process.wait()
+        drain.join(timeout=10)
         stderr.close()
-        if process.wait() != 0:
-            msg = f"rbd export of {values['image']}@{values['snapshot']} failed: {errors}"
+        if code != 0:
+            detail = b"".join(errors).decode(errors="replace")[-2000:]
+            msg = f"rbd {argv[-3]} failed ({code}): {detail}"
             raise RuntimeError(msg)

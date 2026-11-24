@@ -328,7 +328,8 @@ class FakeProcess:
 
     def __init__(self, argv, stdout=None, stderr=None, fail=False):
         FakeProcess.calls.append(argv)
-        data = b"" if fail else ("rbd:" + argv[-2]).encode() * 100
+        spec = argv[-2]
+        data = b"" if fail else (("rbd:" + spec).encode() * 100)
         self.stdout = io.BytesIO(data)
         self.stderr = io.BytesIO(b"rbd: error opening image" if fail else b"")
         self.code = 1 if fail else 0
@@ -344,12 +345,12 @@ def test_rbd_reads_the_cinder_snapshot_without_temporaries(setup, monkeypatch):
     make, s3, clouds, _ = setup
     FakeProcess.calls = []
     monkeypatch.setattr(cloud_module.subprocess, "Popen", FakeProcess)
-    agent, waldur = make(
-        rbd=RbdConfig(pool="volumes", command=["ssh", "ctrl", "rbd", "export", "{pool}/{image}@{snapshot}", "-"])
-    )
+    agent, waldur = make(rbd=RbdConfig(pool="volumes", command=["ssh", "ctrl", "rbd"], mode="export"))
     agent.poll()
     assert events(waldur)[-1] == "completed"
-    assert FakeProcess.calls[0] == ["ssh", "ctrl", "rbd", "export", "volumes/volume-vol-web@snapshot-snapshot-1", "-"]
+    assert FakeProcess.calls[0] == [
+        "ssh", "ctrl", "rbd", "export", "--no-progress", "volumes/volume-vol-web@snapshot-snapshot-1", "-",
+    ]
     # Only the snapshots were made, and deleted.
     cloud = clouds[0]
     assert cloud.made == ["snapshot-1", "snapshot-2", "snapshot-3"]
@@ -363,12 +364,37 @@ def test_rbd_reads_the_cinder_snapshot_without_temporaries(setup, monkeypatch):
     assert "preparing" not in steps
 
 
+def test_rbd_diff_is_the_default_and_stores_raw(setup, monkeypatch):
+    make, s3, _, _ = setup
+    payload = b"allocated" * 1000
+
+    class DiffProcess(FakeProcess):
+        def __init__(self, argv, **kw):
+            super().__init__(argv)
+            stream = bytearray(b"rbd diff v1\n")
+            stream += b"s" + (8192 * 4).to_bytes(8, "little")
+            stream += b"w" + (8192).to_bytes(8, "little") + len(payload).to_bytes(8, "little") + payload
+            stream += b"e"
+            self.stdout = io.BytesIO(bytes(stream))
+
+    FakeProcess.calls = []
+    monkeypatch.setattr(cloud_module.subprocess, "Popen", DiffProcess)
+    agent, waldur = make(rbd=RbdConfig(command=["rbd"]))
+    agent.poll()
+    assert events(waldur)[-1] == "completed"
+    assert FakeProcess.calls[0][1] == "export-diff"
+    stored = waldur.events[-2]
+    assert stored["capture"]["method"] == "rbd-export-diff"
+    raw = gzip.decompress(s3.objects[f"sys/{stored['revision']}/snapshots/vm/web-1/disk-0"])
+    assert raw == bytes(8192) + payload + bytes(8192 * 4 - 8192 - len(payload))
+
+
 def test_a_failed_rbd_export_fails_the_operation_and_cleans_up(setup, monkeypatch):
     make, s3, clouds, _ = setup
     monkeypatch.setattr(
         cloud_module.subprocess, "Popen", lambda argv, **kw: FakeProcess(argv, fail=True)
     )
-    agent, waldur = make(rbd=RbdConfig(command=["rbd", "export", "{pool}/{image}@{snapshot}", "-"]))
+    agent, waldur = make(rbd=RbdConfig(command=["rbd"], mode="export"))
     agent.poll()
     assert waldur.events[-1]["reasonCode"] == "internal-error"
     assert sorted(clouds[0].deleted) == sorted(clouds[0].made)

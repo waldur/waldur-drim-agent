@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import zlib
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
@@ -19,6 +20,9 @@ import yaml
 PACKAGE_FORMAT_VERSION = "2.0.0"
 # S3's minimum part is 5 MiB; larger parts mean fewer requests.
 PART_SIZE = 64 * 1024 * 1024
+# Parts in flight while the next is read and compressed: memory is about
+# (UPLOADS_IN_FLIGHT + 1) * PART_SIZE.
+UPLOADS_IN_FLIGHT = 2
 
 
 def s3_client(endpoint: str, region: str, access_key: str, secret_key: str, verify: bool) -> Any:
@@ -60,6 +64,9 @@ class StreamedArtifact:
         self.raw_size = self.sent_size = 0
         self.buffer = bytearray()
         self.parts: list[dict[str, Any]] = []
+        # Uploading overlaps reading and compressing the next part.
+        self.pool = ThreadPoolExecutor(max_workers=UPLOADS_IN_FLIGHT)
+        self.pending: list[tuple[int, Future]] = []
 
     def write(self, chunk: bytes) -> None:
         """Add raw bytes."""
@@ -78,22 +85,38 @@ class StreamedArtifact:
     def _send(self, data: bytes) -> None:
         self.sent_hash.update(data)
         self.sent_size += len(data)
-        number = len(self.parts) + 1
-        etag = self.client.upload_part(
-            Bucket=self.bucket,
-            Key=self.key,
-            UploadId=self.upload_id,
-            PartNumber=number,
-            Body=data,
-        )["ETag"]
-        self.parts.append({"PartNumber": number, "ETag": etag})
+        number = len(self.parts) + len(self.pending) + 1
+        # Wait for the oldest upload when the window is full: bounded memory,
+        # and an upload error surfaces here rather than at the end.
+        while len(self.pending) >= UPLOADS_IN_FLIGHT:
+            self._collect_one()
+        self.pending.append(
+            (
+                number,
+                self.pool.submit(
+                    self.client.upload_part,
+                    Bucket=self.bucket,
+                    Key=self.key,
+                    UploadId=self.upload_id,
+                    PartNumber=number,
+                    Body=data,
+                ),
+            )
+        )
+
+    def _collect_one(self) -> None:
+        number, future = self.pending.pop(0)
+        self.parts.append({"PartNumber": number, "ETag": future.result()["ETag"]})
 
     def finish(self) -> dict[str, Any]:
         """Complete the upload; the artifact's index entry."""
         self._push(self.compressor.flush())
-        if self.buffer or not self.parts:
+        if self.buffer or not (self.parts or self.pending):
             self._send(bytes(self.buffer))
             self.buffer.clear()
+        while self.pending:
+            self._collect_one()
+        self.pool.shutdown()
         self.client.complete_multipart_upload(
             Bucket=self.bucket,
             Key=self.key,
@@ -111,6 +134,10 @@ class StreamedArtifact:
 
     def abort(self) -> None:
         """Drop the parts sent so far."""
+        for _, future in self.pending:
+            future.cancel()
+        self.pool.shutdown(wait=True)
+        self.pending.clear()
         self.client.abort_multipart_upload(
             Bucket=self.bucket, Key=self.key, UploadId=self.upload_id
         )
