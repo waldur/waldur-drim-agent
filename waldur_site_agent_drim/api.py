@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -77,18 +78,22 @@ class Emitter:
     def __init__(self, api: WaldurDR, task_id: str, last_seq: int = -1) -> None:
         """Continue numbering after ``last_seq``."""
         self.api, self.task_id, self.seq = api, task_id, last_seq
+        # Disks report from several threads; numbering and posting stay in
+        # one order, as Waldur ignores an event numbered below the last one.
+        self.lock = threading.Lock()
 
     def __call__(self, event: str, **fields: Any) -> dict[str, Any]:
         """Post ``event`` with its fields."""
-        self.seq += 1
-        return self.api.post_event(
-            self.task_id,
-            {
-                "protocolVersion": PROTOCOL_VERSION,
-                "taskId": self.task_id,
-                "seq": self.seq,
-                "event": event,
-                "emittedAt": datetime.now(timezone.utc).isoformat(),
-                **fields,
-            },
-        )
+        with self.lock:
+            self.seq += 1
+            return self.api.post_event(
+                self.task_id,
+                {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "taskId": self.task_id,
+                    "seq": self.seq,
+                    "event": event,
+                    "emittedAt": datetime.now(timezone.utc).isoformat(),
+                    **fields,
+                },
+            )

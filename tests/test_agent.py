@@ -312,15 +312,49 @@ def test_progress_says_which_disk_and_how_far(setup):
     agent, waldur = make()
     agent.poll()
     details = [e["detail"] for e in waldur.events if e["event"] == "progress" and "detail" in e]
-    steps = [(d.get("component"), d["step"]) for d in details]
-    assert steps[:3] == [("web-1", "preparing"), ("web-1", "reading"), ("web-1", "stored")]
+    # Disks interleave when exported in parallel; each one's own steps are in order.
+    for path in ("snapshots/vm/web-1/disk-0", "snapshots/vm/db-1/disk-0", "snapshots/vm/db-1/disk-1"):
+        assert [d["step"] for d in details if d.get("artifact") == path] == [
+            "preparing",
+            "reading",
+            "stored",
+        ]
     stored = [d for d in details if d["step"] == "stored"]
     assert [d["itemsDone"] for d in stored] == [1, 2, 3]
     assert all(d["itemsTotal"] == 3 for d in stored)
-    assert stored[0]["artifact"] == "snapshots/vm/web-1/disk-0"
     assert details[-1] == {"step": "finalizing", "itemsDone": 3, "itemsTotal": 3}
     percents = [e["progressPercent"] for e in waldur.events if "progressPercent" in e]
     assert percents == sorted(percents)
+    assert [e["seq"] for e in waldur.events] == list(range(len(waldur.events)))
+
+
+def test_disks_are_exported_at_once_up_to_the_limit(setup, monkeypatch):
+    make, _, _, _ = setup
+    import threading
+
+    together = threading.Barrier(3, timeout=5)
+    original = FakeCloud.image_chunks
+
+    def chunks(self, image_id):
+        together.wait()  # all three disks must be reading at the same time
+        yield from original(self, image_id)
+
+    monkeypatch.setattr(FakeCloud, "image_chunks", chunks)
+    agent, waldur = make()
+    agent.poll()
+    assert events(waldur)[-1] == "completed"
+
+
+def test_one_disk_at_a_time_when_configured(setup):
+    make, _, _, _ = setup
+    agent, waldur = make()
+    agent.config.parallel_disks = 1
+    agent.poll()
+    details = [e["detail"] for e in waldur.events if "detail" in e and "artifact" in e["detail"]]
+    paths = [d["artifact"] for d in details]
+    # Strictly one after another: each disk's events form one block.
+    blocks = [p for i, p in enumerate(paths) if i == 0 or paths[i - 1] != p]
+    assert len(blocks) == 3
 
 
 class FakeProcess:

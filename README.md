@@ -60,6 +60,20 @@ Waldur never hands out store credentials, so they live here. The OpenStack
 credentials come from `clouds.yaml` and must be able to snapshot the
 infosystem's volumes and, for `quiesced`, stop and start its servers.
 
+## Parallel disks
+
+```yaml
+parallel_disks: 4   # default; 1 exports disks one after another
+```
+
+Disks are exported (and, on restore, imported) this many at a time. Each
+disk's work is mostly hashing and compression on the agent's host, so
+parallel disks use separate cores, until Ceph, the network or the store is
+the limit. Each disk also keeps two parts uploading, so the store sees up to
+twice `parallel_disks` requests at once, and the agent holds about
+3 × 64 MiB per disk in memory. Lower it to spare a busy Ceph cluster or
+store.
+
 ## Reading disks from Ceph RBD
 
 When Cinder keeps volumes in Ceph, the agent can read each snapshot straight

@@ -117,6 +117,7 @@ class Agent:
                 RbdReader(self.config.rbd.pool, self.config.rbd.command, self.config.rbd.mode)
                 if self.config.rbd
                 else None,
+                self.config.parallel_disks,
             ).run()
             emit("package-stored", **stored)
         except Aborted:

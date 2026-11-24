@@ -173,6 +173,7 @@ class PackageWriter:
     def put(self, path: str, data: bytes, content_type: str) -> None:
         """A small artifact, uncompressed."""
         self._put_raw(path, data, content_type)
+        # A single dict assignment: safe from parallel disks.
         self.artifacts[path] = {
             "sizeBytes": len(data),
             "sha256": hashlib.sha256(data).hexdigest(),

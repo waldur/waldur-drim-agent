@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import copy
 import logging
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
@@ -42,6 +44,10 @@ class Precondition(Exception):
     """The command cannot be executed as given."""
 
 
+class _Stopped(Exception):
+    """Another disk failed or the run was aborted; this one stops quietly."""
+
+
 def revision_now() -> str:
     """A revision name from the current time."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
@@ -60,9 +66,11 @@ class Backup:
         producer_version: str,
         schema_path: Optional[str] = None,
         rbd: Optional[RbdReader] = None,
+        parallel_disks: int = 4,
     ) -> None:
         """Prepare a run of ``command``."""
         self.rbd = rbd
+        self.parallel_disks = parallel_disks
         self.command = command
         self.cloud, self.s3, self.emit = cloud, s3, emit
         self.abort_requested = abort_requested
@@ -73,6 +81,7 @@ class Backup:
 
     def log(self, line: str) -> None:
         """Add a line to the package's ``logs/backup.log``."""
+        # list.append is atomic; lines from parallel disks interleave by time.
         self.journal.append(f"{time.monotonic() - self.started:8.1f}s {line}")
         logger.info(line)
 
@@ -104,6 +113,141 @@ class Backup:
             msg = "the manifest has no VM to capture"
             raise Precondition(msg)
         return result
+
+    def _export_all(
+        self,
+        jobs: list[tuple[dict[str, Any], int, str, str]],
+        writer: package.PackageWriter,
+        volumes: list[str],
+        images: list[str],
+    ) -> None:
+        """Every disk into the package, ``parallel_disks`` at a time.
+
+        The first failure, or an abort, stops the others at their next chunk;
+        what they made is cleaned up by the caller.
+        """
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._total = len(jobs) or 1
+        self._done = 0
+        self._reading: dict[str, float] = {}
+        workers = max(1, min(self.parallel_disks, len(jobs) or 1))
+        self.log(f"{len(jobs)} disks, {workers} at a time")
+        errors: list[BaseException] = []
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="drim-disk") as pool:
+            futures = [pool.submit(self._export_one, job, writer, volumes, images) for job in jobs]
+            for future in as_completed(futures):
+                error = future.exception()
+                if error is not None and not isinstance(error, _Stopped):
+                    errors.append(error)
+                    self._stop.set()
+        if errors:
+            aborted = [e for e in errors if isinstance(e, Aborted)]
+            raise aborted[0] if aborted else errors[0]
+
+    def _percent(self) -> int:
+        """Overall progress: stored disks, plus the share of those being read."""
+        share = (self._done + sum(self._reading.values())) / self._total
+        return min(95, 5 + int(90 * share))
+
+    def _export_one(
+        self,
+        job: tuple[dict[str, Any], int, str, str],
+        writer: package.PackageWriter,
+        volumes: list[str],
+        images: list[str],
+    ) -> None:
+        component, index, volume_id, snapshot_id = job
+        if self._stop.is_set():
+            raise _Stopped
+        self.check_abort()
+        cloud = self.cloud
+        path = f"snapshots/vm/{component['name']}/disk-{index}"
+        size = cloud.snapshot_size_bytes(snapshot_id)
+
+        def report(step: str, read: int) -> None:
+            # Counted and posted under one lock, so the percent Waldur sees
+            # never goes backwards between disks.
+            with self._lock:
+                if step == "reading":
+                    self._reading[path] = min(1.0, read / size) if size else 0.0
+                else:
+                    self._reading.pop(path, None)
+                if step == "stored":
+                    self._done += 1
+                self.emit(
+                    "progress",
+                    stage="upload",
+                    progressPercent=self._percent(),
+                    detail={
+                        "component": component["name"],
+                        "artifact": path,
+                        "step": step,
+                        "bytesDone": read,
+                        "bytesTotal": size,
+                        "itemsDone": self._done,
+                        "itemsTotal": self._total,
+                    },
+                )
+
+        image_id = temporary = None
+        try:
+            if self.rbd is not None:
+                chunks = self.rbd.chunks(volume_id, snapshot_id)
+            else:
+                report("preparing", 0)
+                name = self._name(component, index)
+                temporary = cloud.volume_from_snapshot(snapshot_id, name)
+                with self._lock:
+                    volumes.append(temporary)
+                image_id = cloud.upload_to_image(temporary, name)
+                with self._lock:
+                    images.append(image_id)
+                chunks = cloud.image_chunks(image_id)
+            report("reading", 0)
+            stream = writer.stream(path)
+            reported = time.monotonic()
+            try:
+                for chunk in chunks:
+                    if self._stop.is_set():
+                        raise _Stopped
+                    stream.write(chunk)
+                    if time.monotonic() - reported >= PROGRESS_SECONDS:
+                        reported = time.monotonic()
+                        self.check_abort()
+                        report("reading", stream.raw_size)
+                entry = stream.finish()
+            except BaseException:
+                stream.abort()
+                raise
+            disk = component["disks"][index]
+            with self._lock:
+                writer.add_streamed(path, entry)
+            writer.put_json(
+                f"{path}.meta.json",
+                {
+                    "role": disk["role"],
+                    "name": disk["name"],
+                    "virtualSizeBytes": entry["uncompressedSizeBytes"],
+                    "format": entry["format"],
+                    "compression": entry["compression"],
+                    "uncompressedSha256": entry["uncompressedSha256"],
+                    "source": {"volumeId": volume_id, "snapshotId": snapshot_id},
+                },
+            )
+            self.log(
+                f"{path}: {entry['uncompressedSizeBytes']} B raw, {entry['sizeBytes']} B gzip"
+            )
+            report("stored", entry["uncompressedSizeBytes"])
+        finally:
+            if image_id is not None:
+                cloud.delete_image(image_id)
+                with self._lock:
+                    images.remove(image_id)
+            if temporary is not None:
+                cloud.delete_volume(temporary)
+                with self._lock:
+                    volumes.remove(temporary)
 
     def run(self) -> dict[str, Any]:  # noqa: C901 — one pass, in order
         """Capture, upload and describe; returns the ``package-stored`` fields."""
@@ -158,97 +302,19 @@ class Backup:
             for component, _ in vms:
                 component.setdefault("consistency", {}).update(consistency)
 
-            # --- upload: each snapshot read into the package
-            total = len(snapshots) or 1
-            done = 0
-            for component, volume_ids in vms:
-                for index, volume_id in enumerate(volume_ids):
-                    self.check_abort()
-                    snapshot_id = taken[(component["name"], index)]
-                    path = f"snapshots/vm/{component['name']}/disk-{index}"
-                    size = cloud.snapshot_size_bytes(snapshot_id)
-
-                    def report(
-                        step: str,
-                        read: int,
-                        component: dict[str, Any] = component,
-                        path: str = path,
-                        size: int = size,
-                        done: int = done,
-                    ) -> None:
-                        # A stored disk is counted in ``done``, not as a fraction.
-                        fraction = min(1.0, read / size) if size and step == "reading" else 0.0
-                        self.emit(
-                            "progress",
-                            stage="upload",
-                            progressPercent=min(95, 5 + int(90 * (done + fraction) / total)),
-                            detail={
-                                "component": component["name"],
-                                "artifact": path,
-                                "step": step,
-                                "bytesDone": read,
-                                "bytesTotal": size,
-                                "itemsDone": done,
-                                "itemsTotal": total,
-                            },
-                        )
-
-                    if self.rbd is not None:
-                        chunks = self.rbd.chunks(volume_id, snapshot_id)
-                        image_id = temporary = None
-                    else:
-                        report("preparing", 0)
-                        name = self._name(component, index)
-                        temporary = cloud.volume_from_snapshot(snapshot_id, name)
-                        volumes.append(temporary)
-                        image_id = cloud.upload_to_image(temporary, name)
-                        images.append(image_id)
-                        chunks = cloud.image_chunks(image_id)
-                    report("reading", 0)
-                    stream = writer.stream(path)
-                    reported = time.monotonic()
-                    try:
-                        for chunk in chunks:
-                            stream.write(chunk)
-                            if time.monotonic() - reported >= PROGRESS_SECONDS:
-                                reported = time.monotonic()
-                                report("reading", stream.raw_size)
-                        entry = stream.finish()
-                    except BaseException:
-                        stream.abort()
-                        raise
-                    writer.add_streamed(path, entry)
-                    disk = component["disks"][index]
-                    writer.put_json(
-                        f"{path}.meta.json",
-                        {
-                            "role": disk["role"],
-                            "name": disk["name"],
-                            "virtualSizeBytes": entry["uncompressedSizeBytes"],
-                            "format": entry["format"],
-                            "compression": entry["compression"],
-                            "uncompressedSha256": entry["uncompressedSha256"],
-                            "source": {"volumeId": volume_id, "snapshotId": snapshot_id},
-                        },
-                    )
-                    self.log(
-                        f"{path}: {entry['uncompressedSizeBytes']} B raw, "
-                        f"{entry['sizeBytes']} B gzip"
-                    )
-                    done += 1
-                    report("stored", entry["uncompressedSizeBytes"], done=done)
-                    if image_id is not None:
-                        cloud.delete_image(image_id)
-                        images.remove(image_id)
-                    if temporary is not None:
-                        cloud.delete_volume(temporary)
-                        volumes.remove(temporary)
+            # --- upload: each snapshot read into the package, a few at a time
+            jobs = [
+                (component, index, volume_id, taken[(component["name"], index)])
+                for component, volume_ids in vms
+                for index, volume_id in enumerate(volume_ids)
+            ]
+            self._export_all(jobs, writer, volumes, images)
 
             self.emit(
                 "progress",
                 stage="upload",
                 progressPercent=96,
-                detail={"step": "finalizing", "itemsDone": total, "itemsTotal": total},
+                detail={"step": "finalizing", "itemsDone": len(snapshots), "itemsTotal": len(snapshots)},
             )
             writer.put("logs/backup.log", "\n".join(self.journal).encode() + b"\n", "text/plain")
             stored = writer.finish(

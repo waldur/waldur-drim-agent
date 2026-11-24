@@ -61,6 +61,11 @@ class AgentConfig(BaseModel):
     waldur_api_token: str
     waldur_verify_ssl: bool = True
     poll_interval: int = Field(default=30, ge=5)
+    # Disks exported (and, on restore, imported) at a time. Each also keeps
+    # two parts uploading, so the store sees up to twice this many requests
+    # and the agent holds about 3 x 64 MiB per disk. Lower it to spare a busy
+    # Ceph or store; 1 runs disks one after another.
+    parallel_disks: int = Field(default=4, ge=1, le=32)
     openstack: OpenStackConfig = OpenStackConfig()
     # When set, disks are read from Ceph instead of through Glance.
     rbd: Optional[RbdConfig] = None
