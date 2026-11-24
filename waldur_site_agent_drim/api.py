@@ -26,7 +26,7 @@ class WaldurDR:
         """Operations waiting for this agent; fetching them claims them (§9.2)."""
         response = self.client.get(
             "infosystem-dr-operations/",
-            params={"executor": "agent", "state": ["pending", "running"]},
+            params={"executor": "agent", "state": ["PENDING", "RUNNING"]},
         )
         response.raise_for_status()
         return response.json()

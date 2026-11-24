@@ -5,8 +5,9 @@ description = "DRIM disaster-recovery service for Waldur infosystems, as a Waldu
 readme = "README.md"
 authors = [{ name = "OpenNode Team", email = "info@opennodecloud.com" }]
 requires-python = ">=3.9.2, <4"
+# Standalone: it talks to Waldur's DR endpoints itself and imports nothing
+# from the core agent, so it installs where the core's Python floor does not.
 dependencies = [
-    "waldur-site-agent>=1.0.8rc16",
     "httpx>=0.25.0",
     "boto3>=1.40.71",
     "openstacksdk>=1.0.0",
@@ -19,9 +20,6 @@ waldur_site_drim_agent = "waldur_site_agent_drim.agent:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
-
-[tool.uv.sources]
-waldur-site-agent = { workspace = true }
 
 [tool.ruff.lint.extend-per-file-ignores]
 "tests/**/*.py" = [

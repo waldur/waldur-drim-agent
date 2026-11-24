@@ -68,9 +68,10 @@ class Agent:
         handled = 0
         for operation in self.api.pending():
             uuid = operation["uuid"]
-            if operation["state"] == "running" and uuid not in self.started:
+            state = str(operation["state"]).upper()
+            if state == "RUNNING" and uuid not in self.started:
                 self._fail_interrupted(operation)
-            elif operation["state"] == "pending":
+            elif state == "PENDING":
                 self.execute(operation)
             else:
                 continue

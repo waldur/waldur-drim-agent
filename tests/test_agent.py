@@ -37,7 +37,7 @@ def command(requested="crash", operation="backup"):
         "infosystemId": "sys",
         "operation": operation,
         "parameters": {},
-        "state": "running",
+        "state": "RUNNING",
         "store": {
             "uuid": "st1",
             "name": "Lab",
@@ -182,7 +182,7 @@ def setup():
 
     def make(cmd=None, operations=None):
         waldur = FakeWaldur(
-            operations if operations is not None else [{"uuid": TASK, "state": "pending", "last_seq": -1}],
+            operations if operations is not None else [{"uuid": TASK, "state": "PENDING", "last_seq": -1}],
             cmd or command(),
         )
         return (
@@ -287,7 +287,7 @@ def test_other_operations_are_refused(setup):
 
 def test_an_operation_running_before_a_restart_is_failed(setup):
     make, _, clouds, _ = setup
-    agent, waldur = make(operations=[{"uuid": TASK, "state": "running", "last_seq": 4}])
+    agent, waldur = make(operations=[{"uuid": TASK, "state": "RUNNING", "last_seq": 4}])
     agent.poll()
     assert waldur.events == [{**waldur.events[0], "event": "failed", "seq": 5}]
     assert clouds == []
