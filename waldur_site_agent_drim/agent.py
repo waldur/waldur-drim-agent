@@ -23,7 +23,7 @@ from waldur_site_agent_drim import api as api_module
 from waldur_site_agent_drim import config as config_module
 from waldur_site_agent_drim import package
 from waldur_site_agent_drim.backup import Aborted, Backup, Precondition
-from waldur_site_agent_drim.cloud import Cloud
+from waldur_site_agent_drim.cloud import Cloud, RbdReader
 
 logger = logging.getLogger("waldur_site_agent_drim")
 
@@ -114,6 +114,9 @@ class Agent:
                 lambda: bool(self.api.command(uuid)["parameters"].get("abortRequested")),
                 producer_version(),
                 self.config.schema_path,
+                RbdReader(self.config.rbd.pool, self.config.rbd.command)
+                if self.config.rbd
+                else None,
             ).run()
             emit("package-stored", **stored)
         except Aborted:

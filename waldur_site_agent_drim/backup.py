@@ -1,8 +1,13 @@
 """A backup: the infosystem's VMs as one package revision.
 
-Per volume a Cinder snapshot, then a temporary volume from it, Cinder's
-upload-to-image (raw), and the Glance image streamed into the package. The
-agent runs next to the cloud, so the image is read over the local network.
+Per volume a Cinder snapshot, read into the package one of two ways:
+
+- **RBD** (``rbd`` configured): the snapshot is read straight from Ceph, where
+  Cinder keeps it as ``<pool>/volume-<id>@snapshot-<id>``. One read, and
+  unallocated extents cost next to nothing.
+- **Glance**: a temporary volume from the snapshot, Cinder's upload-to-image
+  (raw), and the image streamed; works with any Cinder backend, but copies
+  the provisioned size twice before the package sees a byte.
 
 Consistency is recorded, not assumed (§6.6): ``crash`` takes every snapshot
 in one tight loop (``independent-snapshots``); ``quiesced`` powers the VMs
@@ -20,11 +25,13 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from waldur_site_agent_drim import package
-from waldur_site_agent_drim.cloud import Cloud
+from waldur_site_agent_drim.cloud import Cloud, RbdReader
 
 logger = logging.getLogger(__name__)
 
 QUIESCED = "quiesced"
+# How often a disk being read reports its bytes.
+PROGRESS_SECONDS = 10
 
 
 class Aborted(Exception):
@@ -52,8 +59,10 @@ class Backup:
         abort_requested: Callable[[], bool],
         producer_version: str,
         schema_path: Optional[str] = None,
+        rbd: Optional[RbdReader] = None,
     ) -> None:
         """Prepare a run of ``command``."""
+        self.rbd = rbd
         self.command = command
         self.cloud, self.s3, self.emit = cloud, s3, emit
         self.abort_requested = abort_requested
@@ -149,23 +158,61 @@ class Backup:
             for component, _ in vms:
                 component.setdefault("consistency", {}).update(consistency)
 
-            # --- upload: each snapshot through a temporary volume and image
+            # --- upload: each snapshot read into the package
             total = len(snapshots) or 1
             done = 0
             for component, volume_ids in vms:
                 for index, volume_id in enumerate(volume_ids):
                     self.check_abort()
                     snapshot_id = taken[(component["name"], index)]
-                    name = self._name(component, index)
-                    temporary = cloud.volume_from_snapshot(snapshot_id, name)
-                    volumes.append(temporary)
-                    image_id = cloud.upload_to_image(temporary, name)
-                    images.append(image_id)
                     path = f"snapshots/vm/{component['name']}/disk-{index}"
+                    size = cloud.snapshot_size_bytes(snapshot_id)
+
+                    def report(
+                        step: str,
+                        read: int,
+                        component: dict[str, Any] = component,
+                        path: str = path,
+                        size: int = size,
+                        done: int = done,
+                    ) -> None:
+                        # A stored disk is counted in ``done``, not as a fraction.
+                        fraction = min(1.0, read / size) if size and step == "reading" else 0.0
+                        self.emit(
+                            "progress",
+                            stage="upload",
+                            progressPercent=min(95, 5 + int(90 * (done + fraction) / total)),
+                            detail={
+                                "component": component["name"],
+                                "artifact": path,
+                                "step": step,
+                                "bytesDone": read,
+                                "bytesTotal": size,
+                                "itemsDone": done,
+                                "itemsTotal": total,
+                            },
+                        )
+
+                    if self.rbd is not None:
+                        chunks = self.rbd.chunks(volume_id, snapshot_id)
+                        image_id = temporary = None
+                    else:
+                        report("preparing", 0)
+                        name = self._name(component, index)
+                        temporary = cloud.volume_from_snapshot(snapshot_id, name)
+                        volumes.append(temporary)
+                        image_id = cloud.upload_to_image(temporary, name)
+                        images.append(image_id)
+                        chunks = cloud.image_chunks(image_id)
+                    report("reading", 0)
                     stream = writer.stream(path)
+                    reported = time.monotonic()
                     try:
-                        for chunk in cloud.image_chunks(image_id):
+                        for chunk in chunks:
                             stream.write(chunk)
+                            if time.monotonic() - reported >= PROGRESS_SECONDS:
+                                reported = time.monotonic()
+                                report("reading", stream.raw_size)
                         entry = stream.finish()
                     except BaseException:
                         stream.abort()
@@ -189,28 +236,36 @@ class Backup:
                         f"{entry['sizeBytes']} B gzip"
                     )
                     done += 1
-                    self.emit(
-                        "progress",
-                        stage="upload",
-                        progressPercent=min(95, 5 + int(90 * done / total)),
-                    )
-                    cloud.delete_image(image_id)
-                    images.remove(image_id)
-                    cloud.delete_volume(temporary)
-                    volumes.remove(temporary)
+                    report("stored", entry["uncompressedSizeBytes"], done=done)
+                    if image_id is not None:
+                        cloud.delete_image(image_id)
+                        images.remove(image_id)
+                    if temporary is not None:
+                        cloud.delete_volume(temporary)
+                        volumes.remove(temporary)
 
-            self.emit("progress", stage="upload", progressPercent=96)
+            self.emit(
+                "progress",
+                stage="upload",
+                progressPercent=96,
+                detail={"step": "finalizing", "itemsDone": total, "itemsTotal": total},
+            )
             writer.put("logs/backup.log", "\n".join(self.journal).encode() + b"\n", "text/plain")
             stored = writer.finish(
                 manifest,
-                capture={"mode": "full", "method": "volume-upload-to-image"},
+                capture={
+                    "mode": "full",
+                    "method": "rbd-export" if self.rbd else "volume-upload-to-image",
+                },
                 producer={
                     "name": "waldur-site-agent DRIM service",
                     "version": self.producer_version,
                 },
                 tools={
                     "waldur-site-agent-drim": self.producer_version,
-                    "export": "cinder upload-to-image (raw), glance image-data",
+                    "export": "rbd export of the cinder snapshot"
+                    if self.rbd
+                    else "cinder upload-to-image (raw), glance image-data",
                     "compression": "zlib gzip, level 1",
                 },
                 encryption=store.get("encryption") or "none",

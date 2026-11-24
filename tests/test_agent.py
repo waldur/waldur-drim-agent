@@ -5,9 +5,14 @@ import json
 import pytest
 import yaml
 
+import io
+
+import httpx
+
 from waldur_site_agent_drim import agent as agent_module
+from waldur_site_agent_drim import api as api_module
 from waldur_site_agent_drim import cloud as cloud_module
-from waldur_site_agent_drim.config import AgentConfig, StoreConfig
+from waldur_site_agent_drim.config import AgentConfig, RbdConfig, StoreConfig
 
 TASK = "0123456789abcdef0123456789abcdef"
 
@@ -127,6 +132,9 @@ class FakeCloud:
     def wait_snapshot(self, snapshot_id):
         pass
 
+    def snapshot_size_bytes(self, snapshot_id):
+        return 8192
+
     def volume_from_snapshot(self, snapshot_id, name):
         return self._id("volume")
 
@@ -180,7 +188,8 @@ def setup():
         clouds.append(FakeCloud(name))
         return clouds[-1]
 
-    def make(cmd=None, operations=None):
+    def make(cmd=None, operations=None, rbd=None):
+        config.rbd = rbd
         waldur = FakeWaldur(
             operations if operations is not None else [{"uuid": TASK, "state": "PENDING", "last_seq": -1}],
             cmd or command(),
@@ -296,3 +305,101 @@ def test_an_operation_running_before_a_restart_is_failed(setup):
 def test_cloud_waits_fail_on_an_error_status():
     with pytest.raises(RuntimeError):
         cloud_module.Cloud._wait(lambda: "error", ("available",), 10, "volume v")
+
+
+def test_progress_says_which_disk_and_how_far(setup):
+    make, _, _, _ = setup
+    agent, waldur = make()
+    agent.poll()
+    details = [e["detail"] for e in waldur.events if e["event"] == "progress" and "detail" in e]
+    steps = [(d.get("component"), d["step"]) for d in details]
+    assert steps[:3] == [("web-1", "preparing"), ("web-1", "reading"), ("web-1", "stored")]
+    stored = [d for d in details if d["step"] == "stored"]
+    assert [d["itemsDone"] for d in stored] == [1, 2, 3]
+    assert all(d["itemsTotal"] == 3 for d in stored)
+    assert stored[0]["artifact"] == "snapshots/vm/web-1/disk-0"
+    assert details[-1] == {"step": "finalizing", "itemsDone": 3, "itemsTotal": 3}
+    percents = [e["progressPercent"] for e in waldur.events if "progressPercent" in e]
+    assert percents == sorted(percents)
+
+
+class FakeProcess:
+    calls: list = []
+
+    def __init__(self, argv, stdout=None, stderr=None, fail=False):
+        FakeProcess.calls.append(argv)
+        data = b"" if fail else ("rbd:" + argv[-2]).encode() * 100
+        self.stdout = io.BytesIO(data)
+        self.stderr = io.BytesIO(b"rbd: error opening image" if fail else b"")
+        self.code = 1 if fail else 0
+
+    def wait(self):
+        return self.code
+
+    def kill(self):
+        pass
+
+
+def test_rbd_reads_the_cinder_snapshot_without_temporaries(setup, monkeypatch):
+    make, s3, clouds, _ = setup
+    FakeProcess.calls = []
+    monkeypatch.setattr(cloud_module.subprocess, "Popen", FakeProcess)
+    agent, waldur = make(
+        rbd=RbdConfig(pool="volumes", command=["ssh", "ctrl", "rbd", "export", "{pool}/{image}@{snapshot}", "-"])
+    )
+    agent.poll()
+    assert events(waldur)[-1] == "completed"
+    assert FakeProcess.calls[0] == ["ssh", "ctrl", "rbd", "export", "volumes/volume-vol-web@snapshot-snapshot-1", "-"]
+    # Only the snapshots were made, and deleted.
+    cloud = clouds[0]
+    assert cloud.made == ["snapshot-1", "snapshot-2", "snapshot-3"]
+    assert sorted(cloud.deleted) == sorted(cloud.made)
+    stored = waldur.events[-2]
+    assert stored["capture"]["method"] == "rbd-export"
+    prefix = f"sys/{stored['revision']}/"
+    raw = gzip.decompress(s3.objects[prefix + "snapshots/vm/db-1/disk-1"])
+    assert raw == b"rbd:volumes/volume-vol-db-data@snapshot-snapshot-3" * 100
+    steps = {e["detail"]["step"] for e in waldur.events if "detail" in e}
+    assert "preparing" not in steps
+
+
+def test_a_failed_rbd_export_fails_the_operation_and_cleans_up(setup, monkeypatch):
+    make, s3, clouds, _ = setup
+    monkeypatch.setattr(
+        cloud_module.subprocess, "Popen", lambda argv, **kw: FakeProcess(argv, fail=True)
+    )
+    agent, waldur = make(rbd=RbdConfig(command=["rbd", "export", "{pool}/{image}@{snapshot}", "-"]))
+    agent.poll()
+    assert waldur.events[-1]["reasonCode"] == "internal-error"
+    assert sorted(clouds[0].deleted) == sorted(clouds[0].made)
+    assert s3.uploads == {}
+
+
+def test_posting_an_event_is_retried_until_waldur_answers(monkeypatch):
+    answers = [httpx.ConnectError("down"), httpx.Response(502), httpx.Response(200, json={"applied": True})]
+
+    def handler(request):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(api_module.time, "sleep", lambda seconds: None)
+    api = api_module.WaldurDR("http://waldur/api/", "t")
+    api.client = httpx.Client(base_url="http://waldur/api/", transport=httpx.MockTransport(handler))
+    assert api.post_event(TASK, {"seq": 0, "event": "accepted"}) == {"applied": True}
+    assert answers == []
+
+
+def test_a_refused_event_is_not_retried(monkeypatch):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(400, json={"seq": "bad"})
+
+    api = api_module.WaldurDR("http://waldur/api/", "t")
+    api.client = httpx.Client(base_url="http://waldur/api/", transport=httpx.MockTransport(handler))
+    with pytest.raises(httpx.HTTPStatusError):
+        api.post_event(TASK, {"seq": 0, "event": "accepted"})
+    assert len(calls) == 1

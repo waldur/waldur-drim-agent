@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
 import httpx
+
+logger = logging.getLogger(__name__)
+POST_ATTEMPTS = 6
 
 PROTOCOL_VERSION = "1.0"
 
@@ -38,10 +43,32 @@ class WaldurDR:
         return response.json()
 
     def post_event(self, uuid: str, payload: dict[str, Any]) -> dict[str, Any]:
-        """Report one event; the answer says whether it applied."""
-        response = self.client.post(f"infosystem-dr-operations/{uuid}/events/", json=payload)
-        response.raise_for_status()
-        return response.json()
+        """Report one event; the answer says whether it applied.
+
+        Retried when Waldur cannot be reached or answers 5xx: Waldur ignores
+        an event whose ``seq`` it already has, so a retry never applies twice,
+        and an hour-long capture does not fail on a restart of the API.
+        """
+        for attempt in range(POST_ATTEMPTS):
+            try:
+                response = self.client.post(
+                    f"infosystem-dr-operations/{uuid}/events/", json=payload
+                )
+                if response.status_code < 500:  # noqa: PLR2004
+                    response.raise_for_status()
+                    return response.json()
+                error: Exception = httpx.HTTPStatusError(
+                    f"{response.status_code}", request=response.request, response=response
+                )
+            except httpx.TransportError as e:
+                error = e
+            if attempt + 1 == POST_ATTEMPTS:
+                raise error
+            delay = min(60, 2 ** (attempt + 1))
+            logger.warning("Posting event %s failed (%s); retrying in %ss", payload["seq"], error, delay)
+            time.sleep(delay)
+        msg = "unreachable"
+        raise RuntimeError(msg)
 
 
 class Emitter:

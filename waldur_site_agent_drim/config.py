@@ -32,6 +32,26 @@ class OpenStackConfig(BaseModel):
     cloud: str = "overcloud"
 
 
+class RbdConfig(BaseModel):
+    """Reading Cinder snapshots straight from Ceph RBD, the fast path.
+
+    ``command`` is run once per disk and must write the snapshot's raw bytes
+    to stdout. Its arguments may use ``{pool}``, ``{image}`` and
+    ``{snapshot}``: Cinder's RBD driver names them ``volume-<volume id>`` and
+    ``snapshot-<snapshot id>``. It can run ``rbd`` locally, or on a host that
+    reaches Ceph, over SSH.
+
+    The Ceph account it uses MUST be read-only: ``mon 'profile rbd'`` and
+    ``osd 'profile rbd-read-only pool=<pool>'``. A backup only reads; an
+    account that can write to the cloud's pools turns the DR service into a
+    way to destroy the very data it protects. Do not reuse the cloud's own
+    account (``client.openstack`` and the like).
+    """
+
+    pool: str = "volumes"
+    command: list[str]
+
+
 class AgentConfig(BaseModel):
     """The whole configuration."""
 
@@ -40,6 +60,8 @@ class AgentConfig(BaseModel):
     waldur_verify_ssl: bool = True
     poll_interval: int = Field(default=30, ge=5)
     openstack: OpenStackConfig = OpenStackConfig()
+    # When set, disks are read from Ceph instead of through Glance.
+    rbd: Optional[RbdConfig] = None
     stores: list[StoreConfig]
     # The DRIM JSON schema to ship in each package's representation-info.
     schema_path: Optional[str] = None

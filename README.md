@@ -17,13 +17,20 @@ Waldur.
    manifest and the store (without credentials), and executes it:
    - one Cinder snapshot per volume, all together; with `quiesced`, the VMs
      are powered off first and started again in boot order;
-   - per snapshot, a temporary volume, Cinder's upload-to-image (raw), and
-     the image streamed through sha256 and gzip into a multipart upload;
+   - each snapshot read into the package, through sha256 and gzip into a
+     multipart upload: straight from Ceph RBD when `rbd` is configured (see
+     below), otherwise through a temporary volume, Cinder's upload-to-image
+     (raw) and Glance;
    - the manifest, representation information, `index.json` and a BagIt
      checksum list.
 4. Every step is reported as an event (`accepted`, `started`, `progress`,
    `package-stored`, `completed`, or `failed`/`aborted`). Waldur registers
-   the package from the `package-stored` event.
+   the package from the `package-stored` event. While a disk is read, a
+   `progress` event every 10 seconds says which component and artifact, the
+   step (`preparing`, `reading`, `stored`, `finalizing`), and bytes and disks
+   done. Events name only manifest components and package paths, never
+   volume ids, pools or hosts. A post that fails to reach Waldur is retried,
+   which is safe: Waldur ignores an event whose `seq` it already has.
 
 Temporary snapshots, volumes and images are deleted on every exit path. An
 abort requested in Waldur stops the run before the next disk. An operation
@@ -52,6 +59,43 @@ schema_path: /opt/drim-spec/schema/drim-v1beta1.json
 Waldur never hands out store credentials, so they live here. The OpenStack
 credentials come from `clouds.yaml` and must be able to snapshot the
 infosystem's volumes and, for `quiesced`, stop and start its servers.
+
+## Reading disks from Ceph RBD
+
+When Cinder keeps volumes in Ceph, the agent can read each snapshot straight
+from the pool instead of copying it through a temporary volume and Glance.
+That is one read instead of three copies, and the parts of a disk that were
+never written cost next to nothing. On the OpenStack path a 10 GiB volume
+takes minutes however little of it holds data.
+
+```yaml
+rbd:
+  pool: volumes
+  # Run once per disk; must write the snapshot's raw bytes to stdout.
+  # {pool}, {image} and {snapshot} are filled in (Cinder names them
+  # volume-<volume id> and snapshot-<snapshot id>).
+  command: [ssh, -o, BatchMode=yes, drim@ceph-client-host,
+            "rbd --id drim export {pool}/{image}@{snapshot} -"]
+```
+
+The command can run `rbd` where the agent runs, or on any host that reaches
+the Ceph monitors and OSDs. On a TripleO overcloud the director usually does
+not; controllers and computes do.
+
+> **The Ceph account MUST be read-only.** A backup only reads, so give it
+> nothing else:
+>
+> ```sh
+> ceph auth get-or-create client.drim \
+>     mon 'profile rbd' \
+>     osd 'profile rbd-read-only pool=volumes'
+> ```
+>
+> Never point the agent at the cloud's own account (`client.openstack`,
+> `client.cinder`): those can write to and delete every volume, image and
+> VM disk, which would make the DR service a way to destroy the data it
+> exists to protect. Keep the keyring readable by the agent's user only
+> (mode 0600).
 
 ## Running
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import time
 from collections.abc import Iterator
 from typing import Any, Callable, Optional
@@ -56,6 +57,10 @@ class Cloud:
             SNAPSHOT_TIMEOUT,
             f"snapshot {snapshot_id}",
         )
+
+    def snapshot_size_bytes(self, snapshot_id: str) -> int:
+        """The snapshot's provisioned size."""
+        return self.conn.block_storage.get_snapshot(snapshot_id).size * 1024**3
 
     def volume_from_snapshot(self, snapshot_id: str, name: str) -> str:
         """A temporary volume holding the snapshot, once it is available."""
@@ -130,3 +135,44 @@ class Cloud:
         """Power the server on, unless it is on."""
         if self.server_status(server_id) == "SHUTOFF":
             self.conn.compute.start_server(server_id)
+
+
+class RbdReader:
+    """Reads a Cinder snapshot from Ceph by running the configured command."""
+
+    def __init__(
+        self, pool: str, command: list[str], popen: Optional[Callable[..., Any]] = None
+    ) -> None:
+        """Keep the command template; ``popen`` is for tests."""
+        self.pool, self.command = pool, command
+        self.popen = popen or subprocess.Popen
+
+    def chunks(self, volume_id: str, snapshot_id: str) -> Iterator[bytes]:
+        """The snapshot's raw bytes; raises if the command fails."""
+        values = {
+            "pool": self.pool,
+            "image": f"volume-{volume_id}",
+            "snapshot": f"snapshot-{snapshot_id}",
+        }
+        argv = [part.format(**values) for part in self.command]
+        process = self.popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        stdout, stderr = process.stdout, process.stderr
+        if stdout is None or stderr is None:
+            msg = "the rbd command has no pipes"
+            raise RuntimeError(msg)
+        try:
+            while True:
+                chunk = stdout.read(CHUNK_BYTES)
+                if not chunk:
+                    break
+                yield chunk
+        except BaseException:
+            process.kill()
+            raise
+        finally:
+            stdout.close()
+        errors = stderr.read().decode(errors="replace")[-2000:]
+        stderr.close()
+        if process.wait() != 0:
+            msg = f"rbd export of {values['image']}@{values['snapshot']} failed: {errors}"
+            raise RuntimeError(msg)
