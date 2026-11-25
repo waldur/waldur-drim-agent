@@ -549,6 +549,8 @@ class Restore:
         self.volume_gib: dict[tuple[str, int], int] = {}
         self.flavors: dict[str, tuple[str, int, int]] = {}
         self._open_group_id = ""
+        # The disk each image was made for.
+        self.image_disks: dict[str, tuple[str, int]] = {}
 
     def check_abort(self) -> None:
         """Stop if Waldur asked to."""
@@ -678,6 +680,8 @@ class Restore:
             image_id = self._made(
                 "images", self.box.create_image(self._name(component["name"], str(number)))
             )
+            with self._lock:
+                self.image_disks[image_id] = (component["name"], number)
             report("reading", 0)
             # Whatever stops the stream (a mismatch, an abort) reaches the
             # upload as an error inside the HTTP client; the original is kept.

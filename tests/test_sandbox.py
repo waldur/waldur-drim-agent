@@ -57,3 +57,31 @@ def test_an_ambiguous_foreign_or_missing_image_is_refused(images):
 def test_an_id_of_a_foreign_image_is_refused():
     with pytest.raises(LookupError):
         box_with(image(OTHER, "x", owner="p-attacker", visibility="shared")).image_id(OTHER)
+
+
+def test_a_409_on_image_delete_is_an_image_in_use_and_a_kept_base_is_tagged():
+    from openstack import exceptions
+
+    calls = []
+
+    class Images:
+        def delete_image(self, image_id, ignore_missing=True):
+            raise exceptions.ConflictException("Image is in use")
+
+        def update_image(self, image_id, **attrs):
+            calls.append(("update", image_id, attrs))
+
+        def add_tag(self, image_id, tag):
+            calls.append(("tag", image_id, tag))
+
+        def images(self, owner=None):
+            return [SimpleNamespace(id="i1", name="db-1-disk-0-base", tags=["drim-base"]),
+                    SimpleNamespace(id="i2", name="other", tags=[])]
+
+    box = sandbox.RecoveryTarget("op" * 16, "overcloud", project_id="p-dr", connect=lambda **kw: None)
+    box.conn = SimpleNamespace(image=Images())
+    with pytest.raises(sandbox.ImageInUse):
+        box.delete_image("i1")
+    box.keep_image("i1", "db-1-disk-0-base")
+    assert calls == [("update", "i1", {"name": "db-1-disk-0-base"}), ("tag", "i1", "drim-base")]
+    assert box.base_images() == [("i1", "db-1-disk-0-base")]

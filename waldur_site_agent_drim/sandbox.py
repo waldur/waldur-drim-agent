@@ -36,6 +36,13 @@ UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}
 KINDS = ("servers", "ports", "volumes", "images", "groups", "routers", "networks", "keypairs", "projects")
 
 
+BASE_TAG = "drim-base"
+
+
+class ImageInUse(Exception):
+    """Glance refuses to delete an image a volume still clones from."""
+
+
 def marker(operation: str) -> str:
     """The description of what a run makes."""
     return f"drim-validation {operation}"
@@ -454,8 +461,32 @@ class Sandbox:
         self.conn.block_storage.delete_volume(volume_id, ignore_missing=True)
 
     def delete_image(self, image_id: str) -> None:
-        """Delete an image."""
-        self.conn.image.delete_image(image_id, ignore_missing=True)
+        """Delete an image; ``ImageInUse`` when a volume still clones from it.
+
+        With Ceph-backed Glance and Cinder a volume made from a raw image is a
+        copy-on-write clone of it, and Glance answers 409 until the volume is
+        flattened or deleted.
+        """
+        from openstack import exceptions  # noqa: PLC0415
+
+        try:
+            self.conn.image.delete_image(image_id, ignore_missing=True)
+        except exceptions.ConflictException as e:
+            raise ImageInUse(image_id) from e
+
+    def keep_image(self, image_id: str, name: str) -> None:
+        """Keep an image as the base of the volumes cloned from it: its own
+        name and a ``drim-base`` tag, for ``cleanup-bases``."""
+        self.conn.image.update_image(image_id, name=name)
+        self.conn.image.add_tag(image_id, BASE_TAG)
+
+    def base_images(self) -> list[tuple[str, str]]:
+        """The kept base images of this project: id and name."""
+        return [
+            (i.id, i.name)
+            for i in self.conn.image.images(owner=self.project_id)
+            if BASE_TAG in (i.tags or [])
+        ]
 
     def delete_group(self, group_id: str) -> None:
         """Delete a security group."""

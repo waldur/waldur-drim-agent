@@ -474,3 +474,26 @@ def test_the_command_line_never_talks_to_waldur(lab, tmp_path, monkeypatch, caps
     assert agent_module.main([*base, "recover", "-c", str(path), "--infosystem", "sys", "--target", "dr-site",
                               "--gates", "skip", "--index-sha256", stored["indexChecksum"]]) == offline.EXIT_REFUSED
     assert "REFUSED" in capsys.readouterr().err
+
+
+def test_cleanup_bases_deletes_the_bases_no_volume_clones_from(lab):
+    from waldur_site_agent_drim import sandbox as sandbox_module
+
+    make, _, boxes, lines, _, _ = lab
+
+    def configure(box):
+        box.base_images = lambda: [("img-1", "db-1-disk-0-base"), ("img-2", "web-1-disk-0-base")]
+
+        def delete_image(image_id):
+            if image_id == "img-2":
+                raise sandbox_module.ImageInUse(image_id)
+            box.deleted.append(image_id)
+
+        box.delete_image = delete_image
+
+    tool = make(on_box=configure)
+    assert tool.cleanup_bases("dr-site") == offline.EXIT_FAILED
+    assert boxes[0].deleted == ["img-1"]
+    assert "web-1-disk-0-base: still the base of a volume; kept" in lines
+    with pytest.raises(offline.Refused):
+        tool.cleanup_bases("elsewhere")

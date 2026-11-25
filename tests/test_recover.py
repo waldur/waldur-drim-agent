@@ -6,6 +6,7 @@ import pytest
 
 from waldur_site_agent_drim import agent as agent_module
 from waldur_site_agent_drim import recover
+from waldur_site_agent_drim import sandbox as sandbox_module
 from waldur_site_agent_drim.backup import Precondition
 from waldur_site_agent_drim.config import (
     AgentConfig,
@@ -107,6 +108,8 @@ class FakeTarget(FakeSandbox):
         self.probe_error = False
         self.opened = False
         self.scoped_to = "p-dr"
+        self.cow_clones = False  # Ceph-backed Glance and Cinder
+        self.kept = {}
 
     def open(self):
         self.opened = True
@@ -117,6 +120,14 @@ class FakeTarget(FakeSandbox):
         network, subnet = super().create_network(name, cidr, pools)
         self.networks[name] = {"cidr": cidr, "gateway": gateway_ip, "pools": pools}
         return network, subnet
+
+    def delete_image(self, image_id):
+        if self.cow_clones and image_id in self.made:
+            raise sandbox_module.ImageInUse(image_id)
+        self.deleted.append(image_id)
+
+    def keep_image(self, image_id, name):
+        self.kept[image_id] = name
 
     def find_network(self, name):
         return f"existing-{name}", f"existing-subnet-{name}", "10.42.0.0/24"
@@ -657,3 +668,25 @@ def test_verify_first_checks_every_disk_before_anything_is_made(setup):
     s3.objects[key] = original
     assert waldur.events[-1]["reasonCode"] == "validation-failed"
     assert boxes[-1].made and sorted(boxes[-1].deleted) == sorted(boxes[-1].made)
+
+
+def test_images_that_volumes_clone_from_are_kept_as_named_bases(setup, caplog):
+    import logging
+
+    make, boxes, _, _ = setup
+
+    def configure(box):
+        box.cow_clones = True
+
+    agent, waldur = make(gates=[], configure=configure)
+    with caplog.at_level(logging.INFO):
+        agent.poll()
+    assert names(waldur)[-1] == "completed"
+    box = boxes[0]
+    images = [i for i in box.made if box.kinds.get(i) == "image"]
+    assert sorted(box.kept.values()) == ["db-1-disk-0-base", "db-1-disk-1-base", "web-1-disk-0-base"]
+    assert set(box.kept) == set(images) and not set(images) & set(box.deleted)
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING and "image" in r.getMessage()]
+    assert "drimr-" not in json.dumps(waldur.events)
+    done = [r.getMessage() for r in caplog.records if "completed: recovered" in r.getMessage()][0]
+    assert "web-1-disk-0-base" in done

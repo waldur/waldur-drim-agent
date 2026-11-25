@@ -305,6 +305,8 @@ class Recovery(Restore):
         # Made for the run only; deleted at hand-over.
         self.temporary: dict[str, list[str]] = {kind: [] for kind in sandbox.KINDS}
         self.handed_over = False
+        # Images kept as the bases of cloned volumes, by name.
+        self.bases: list[dict[str, Any]] = []
         self.group_fidelity: list[dict[str, Any]] = []
         self.probe = ""
 
@@ -416,6 +418,7 @@ class Recovery(Restore):
             "routed": bool(network["router"]),
             "addressesPreserved": sum(1 for v in network["preserved"].values() if v),
             "securityGroups": self.group_fidelity,
+            "baseImages": self.bases,
         }
         self._progress("restore", 99, step="finalizing", itemsDone=len(servers), itemsTotal=len(vms))
         return summary
@@ -864,12 +867,37 @@ class Recovery(Restore):
         self._progress("cleanup", 95)
         for port_id, groups in network["port_groups"].items():
             self.box.set_port_groups(port_id, groups)
-        self.temporary["images"] = list(self.created["images"])
         self.handed_over = True
         if not teardown(self.box, self.temporary):
-            # An image a volume still clones from may refuse to go.
             logger.warning(
                 "Recovery %s: could not delete temporary %s",
                 self.operation,
                 ", ".join(f"{len(v)} {k}" for k, v in self.temporary.items() if v),
             )
+        self._settle_images()
+
+    def _settle_images(self) -> None:
+        """Delete the images the volumes were made from, or keep them as their
+        bases where Glance refuses because the volumes are clones of them
+        (Ceph-backed Glance and Cinder)."""
+        for image_id in list(self.created["images"]):
+            component, number = self.image_disks.get(image_id, ("disk", 0))
+            try:
+                self.box.delete_image(image_id)
+                continue
+            except sandbox.ImageInUse:
+                name = f"{component}-disk-{number}-base"
+            except Exception:
+                logger.exception("Recovery %s: could not delete an image", self.operation)
+                name = f"{component}-disk-{number}-base"
+            try:
+                self.box.keep_image(image_id, name)
+            except Exception:
+                logger.exception("Recovery %s: could not rename the base image %s", self.operation, name)
+            logger.info(
+                "Recovery %s: %s is a copy-on-write clone; its base image is kept as %s",
+                self.operation,
+                self._volume_name(component, number),
+                name,
+            )
+            self.bases.append({"component": component, "disk": number, "image": name})

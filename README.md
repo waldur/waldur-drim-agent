@@ -489,9 +489,36 @@ agent's OpenStack account needs a role in the target project (or use
    The recovered servers, volumes, ports, networks, router and security
    groups stay, running, and keep their `drim-recovery <operation>`
    description or `drim-operation` metadata as provenance. No floating IPs
-   are allocated and DNS is not changed: cut-over is manual (§8.3). An image
-   that a volume still clones from (Ceph-backed Glance and Cinder) may
-   refuse to go; that is logged and left, named `drimr-<operation>-…`.
+   are allocated and DNS is not changed: cut-over is manual (§8.3).
+
+### Base images (Ceph-backed Glance and Cinder)
+
+Each disk is restored through a Glance image, and a volume is made from it.
+Where Glance and Cinder share a Ceph cluster, that volume is a copy-on-write
+**clone** of the image, so Glance refuses to delete the image (409) for as
+long as the volume exists. Cinder has no API to flatten a volume, nor to
+write a volume without an image, so the agent cannot avoid this from the
+outside. At hand-over it therefore:
+
+- deletes every image it can: on other backends, or where the deployment
+  flattens clones, nothing is left;
+- keeps an image Glance refuses to delete as part of the recovered system:
+  renamed `<component>-disk-<n>-base` (beside the volume
+  `<component>-disk-<n>`), tagged `drim-base`, private to the target project,
+  and listed in the recovery's summary (`baseImages`, in the agent log and
+  in an offline run's report). This is expected, not an error, and logged
+  at INFO.
+
+The trade-off: a base image costs no space of its own (the clone shares its
+data), but it stays until its volume is flattened (`rbd flatten`, by the
+cloud's operators) or deleted. Then delete it:
+
+```bash
+waldur_site_drim_agent offline cleanup-bases -c drim-agent.yaml --target <profile>
+```
+
+which deletes every `drim-base` image of the target project no volume clones
+from any more, and lists those still in use (exit 1 while any is left).
 
 ### Gates
 

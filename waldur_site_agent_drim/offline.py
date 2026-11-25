@@ -918,6 +918,31 @@ class Offline:
         except Exception:
             logger.exception("Could not write the report into the store; it is in %s", local)
 
+    # --- base images ---
+
+    def cleanup_bases(self, target_name: str) -> int:
+        """Delete the base images recoveries kept in a target, where no
+        volume clones from them any more; 0 when none is left."""
+        settings = self.config.recovery
+        target = settings.targets.get(target_name) if settings else None
+        if target is None:
+            msg = f"no recovery target {target_name!r} is configured"
+            raise Refused(msg)
+        box = self.recovery_factory("cleanup-bases", target)
+        box.open()
+        left = 0
+        for image_id, name in box.base_images():
+            try:
+                box.delete_image(image_id)
+            except sandbox.ImageInUse:
+                left += 1
+                self.say(f"{name}: still the base of a volume; kept")
+                continue
+            self.say(f"{name}: deleted")
+        if not left:
+            self.say("No base images left.")
+        return EXIT_OK if not left else EXIT_FAILED
+
     # --- reconcile ---
 
     def reconcile(self, store_name: Optional[str], infosystem: str) -> list[dict[str, Any]]:
@@ -990,6 +1015,8 @@ def main(args: Any, config: config_module.AgentConfig) -> int:
                 args.operator,
                 not args.no_verify_first,
             )
+        if args.offline == "cleanup-bases":
+            return tool.cleanup_bases(args.target)
         if args.offline == "reconcile":
             tool.reconcile(args.store, args.infosystem)
             return EXIT_OK
@@ -1035,3 +1062,8 @@ def add_parser(commands: Any) -> None:
     )
     reconcile = sub.add_parser("reconcile", help="the offline recoveries in the store, for Waldur to import")
     common(reconcile)
+    bases = sub.add_parser(
+        "cleanup-bases", help="delete the base images recoveries kept, once no volume clones from them"
+    )
+    bases.add_argument("-c", "--config", default=argparse.SUPPRESS, help="the agent's YAML configuration")
+    bases.add_argument("--target", required=True, help="the recovery target (DR profile slug) in the config")
