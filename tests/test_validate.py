@@ -7,6 +7,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from waldur_site_agent_drim import validate as validate_module
 from waldur_site_agent_drim import agent as agent_module
 from waldur_site_agent_drim import signing, validate
 from waldur_site_agent_drim.config import AgentConfig, StoreConfig, ValidationConfig
@@ -166,6 +167,7 @@ class FakeSandbox:
         self.reachable = True
         self.key_accepted = True
         self.answer = None  # (row, component) -> {"rc":…, "out":…} overrides
+        self.break_uploads = 0  # uploads that break off in transit
 
     def _id(self, kind):
         self.counter += 1
@@ -216,6 +218,10 @@ class FakeSandbox:
         return self._id("image")
 
     def upload_image(self, image_id, chunks):
+        if self.break_uploads:
+            self.break_uploads -= 1
+            next(iter(chunks), None)
+            raise ConnectionError("upload broke off")
         size = 0
         for chunk in chunks:
             size += len(chunk)
@@ -758,3 +764,34 @@ def test_verified_inflates_in_bounded_pieces_and_catches_a_bad_tail():
     assert sum(len(p) for p in pieces) == len(raw)
     with pytest.raises(validate.ChecksumMismatch):
         list(validate.verified(iter([packed[:-4] + b"\0\0\0\0"]), "d", entry))
+
+
+def test_an_upload_that_breaks_off_is_retried_from_the_store(setup, monkeypatch):
+    make, _, boxes, _, _ = setup
+    monkeypatch.setattr(validate_module, "UPLOAD_RETRY_SECONDS", 0)
+
+    def configure(box):
+        box.break_uploads = 2  # the first two uploads break off
+
+    agent, waldur = make(configure=configure)
+    agent.poll()
+    assert summary(waldur)["verdict"] == "passed"
+    box = boxes[-1]
+    # The broken images were deleted at once; every disk landed in full.
+    broken = [i for i in box.made if i.startswith("fake-image") and i not in box.uploaded]
+    assert len(broken) == 2
+    assert set(broken) <= set(box.deleted)
+
+
+def test_an_upload_that_keeps_breaking_off_fails_the_run_and_tears_down(setup, monkeypatch):
+    make, _, boxes, _, _ = setup
+    monkeypatch.setattr(validate_module, "UPLOAD_RETRY_SECONDS", 0)
+
+    def configure(box):
+        box.break_uploads = 99
+
+    agent, waldur = make(configure=configure)
+    agent.poll()
+    assert waldur.events[-1]["event"] == "failed"
+    box = boxes[-1]
+    assert sorted(box.deleted) == sorted(box.made)

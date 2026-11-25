@@ -65,6 +65,9 @@ GIB = 1024**3
 # thousandfold, so a 4 MiB read must not be inflated in one go.
 INFLATE_BYTES = 8 * 1024 * 1024
 PROGRESS_SECONDS = 10
+# Whole-disk attempts when an upload to Glance breaks off in transit.
+UPLOAD_ATTEMPTS = 3
+UPLOAD_RETRY_SECONDS = 10
 POLL_SECONDS = 5
 # A guest that has written nothing to its console by then is not going to.
 SILENT_CONSOLE_SECONDS = 180
@@ -817,7 +820,6 @@ class Validation:
             self._report_disk(component["name"], path, step, done, raw_total)
 
         report("preparing", 0)
-        image_id = self._made("images", self.box.create_image(self._name(component["name"], str(number))))
         state = {"raw": 0, "reported": time.monotonic()}
 
         def on_chunk(raw_bytes: int) -> None:
@@ -829,28 +831,47 @@ class Validation:
                 self.check_abort()
                 report("reading", raw_bytes)
 
-        report("reading", 0)
-        # Whatever stops the stream (a mismatch, an abort) reaches the upload
-        # as an error inside the HTTP client; the original is kept here.
-        failure: list[BaseException] = []
+        # An upload broken off in transit cannot be resumed: Glance keeps the
+        # image in "saving" and refuses a second PUT (409). The disk is read
+        # again from the store into a new image instead, a few times.
+        for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+            image_id = self._made(
+                "images", self.box.create_image(self._name(component["name"], str(number)))
+            )
+            report("reading", 0)
+            # Whatever stops the stream (a mismatch, an abort) reaches the
+            # upload as an error inside the HTTP client; the original is kept.
+            failure: list[BaseException] = []
 
-        def stream() -> Iterator[bytes]:
+            def stream(failure: list[BaseException] = failure) -> Iterator[bytes]:
+                try:
+                    yield from verified(reader.chunks(revision, path), path, entry, on_chunk)
+                except GeneratorExit:
+                    raise
+                except BaseException as e:
+                    failure.append(e)
+                    raise
+
             try:
-                yield from verified(reader.chunks(revision, path), path, entry, on_chunk)
-            except GeneratorExit:
-                raise
-            except BaseException as e:
-                failure.append(e)
-                raise
-
-        try:
-            stored = self.box.upload_image(image_id, stream())
-        except Exception:
+                stored = self.box.upload_image(image_id, stream())
+            except Exception as e:
+                if failure:
+                    raise failure[0] from None
+                if attempt == UPLOAD_ATTEMPTS or self._stop.is_set():
+                    raise
+                logger.warning(
+                    "Upload of %s broke off (%s); retrying from the store (%d/%d)",
+                    path,
+                    type(e).__name__,
+                    attempt + 1,
+                    UPLOAD_ATTEMPTS,
+                )
+                self._discard_image(image_id)
+                time.sleep(UPLOAD_RETRY_SECONDS * attempt)
+                continue
             if failure:
-                raise failure[0] from None
-            raise
-        if failure:
-            raise failure[0]
+                raise failure[0]
+            break
         with self._lock:
             self.artifacts.append({"path": path, "verdict": PASSED})
         if raw_total and stored and stored != raw_total:
@@ -859,6 +880,17 @@ class Validation:
         with self._lock:
             images[job[0]["name"], number] = image_id
             self._reading[path] = 1.0
+
+    def _discard_image(self, image_id: str) -> None:
+        """Delete a half-uploaded image now rather than at teardown."""
+        try:
+            self.box.delete_image(image_id)
+        except Exception:
+            logger.exception("Could not delete image %s; teardown will retry", image_id)
+            return
+        with self._lock:
+            if image_id in self.created["images"]:
+                self.created["images"].remove(image_id)
 
     def _report_disk(self, component: str, path: str, step: str, done: int, total: int) -> None:
         with self._lock:
