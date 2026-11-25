@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class StoreConfig(BaseModel):
@@ -97,6 +97,58 @@ class ValidationConfig(BaseModel):
     parallel_restores: Optional[int] = Field(default=None, ge=1, le=32)
 
 
+class RecoveryTargetConfig(BaseModel):
+    """Where a recovery to one DR profile lands (§10).
+
+    Keyed in ``recovery.targets`` by the profile's DRIM name, the slug Waldur
+    sends as the recover command's ``parameters.profile``. The project must
+    exist; the agent's user needs a role in it (``cloud``, a ``clouds.yaml``
+    entry scoped to the project, is the alternative).
+    """
+
+    project_id: Optional[str] = None
+    cloud: Optional[str] = None
+    # An external network: the recreated subnets are routed to it, so the
+    # recovered system is reachable. Without one they stay unrouted, and
+    # routing is part of the hand-over.
+    external_network: Optional[str] = None
+    # Manifest network name -> an existing network (name or id) of the
+    # target to attach to instead of recreating it.
+    networks: dict[str, str] = {}
+    # Component name -> flavor, over the profile's flavorMapping and the
+    # smallest flavor that fits.
+    flavor_overrides: dict[str, str] = {}
+    # Keep what a failed or aborted recovery made, for inspection.
+    keep_on_failure: bool = False
+
+    @model_validator(mode="after")
+    def _names_a_project(self) -> RecoveryTargetConfig:
+        if not (self.project_id or self.cloud):
+            msg = "a recovery target names its project_id or a cloud scoped to it"
+            raise ValueError(msg)
+        return self
+
+
+class RecoveryConfig(BaseModel):
+    """Recovering a package into a DR profile's target (§8.3 ``recovery`` mode)."""
+
+    targets: dict[str, RecoveryTargetConfig] = {}
+    # The probe VM that checks startup gates (§6.4) from inside the target:
+    # an image with python3, bash, ssh and cloud-init, and a flavor for it.
+    # Without them a recovery whose manifest has tcp or http startup gates
+    # is refused.
+    probe_image: Optional[str] = None
+    probe_flavor: Optional[str] = None
+    # Seconds a server has to boot.
+    boot_timeout: int = Field(default=600, ge=30)
+    # Login names the probe tries on a component a gate is checked from.
+    ssh_users: list[str] = ["rocky", "cloud-user", "almalinux", "centos", "ubuntu", "debian", "fedora"]
+    # How often a recovery waiting at a gate re-reads its command.
+    gate_poll_interval: int = Field(default=15, ge=10, le=30)
+    # Disks restored at a time; defaults to ``parallel_disks``.
+    parallel_restores: Optional[int] = Field(default=None, ge=1, le=32)
+
+
 class AgentConfig(BaseModel):
     """The whole configuration."""
 
@@ -117,6 +169,8 @@ class AgentConfig(BaseModel):
     schema_path: Optional[str] = None
     # Restoring a package to validate it; without it validations are refused.
     validation: Optional[ValidationConfig] = None
+    # Recovering into a DR profile's target; without it recoveries are refused.
+    recovery: Optional[RecoveryConfig] = None
     # The Ed25519 private key (PEM) that signs each validation report.
     # Without it validations are refused: an unsigned report is no evidence.
     signing_key_path: Optional[str] = None

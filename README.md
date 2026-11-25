@@ -34,8 +34,8 @@ Waldur.
 
 Temporary snapshots, volumes and images are deleted on every exit path. An
 abort requested in Waldur stops the run before the next disk. An operation
-found still running when the agent starts was interrupted, and is reported
-failed.
+found still running (or waiting at a gate) when the agent starts was
+interrupted, and is reported failed.
 
 ## Configuration
 
@@ -52,7 +52,8 @@ stores:
     region: garage
     access_key: <key id>
     secret_key: <secret>
-# optional: the DRIM JSON schema, shipped in each package's representation-info
+# optional: the DRIM JSON schema, shipped in each package's representation-info;
+# it must define spec.recovery (see Recovery → Schema)
 schema_path: /opt/drim-spec/schema/drim-v1beta1.json
 ```
 
@@ -326,6 +327,148 @@ replace both. The fingerprint is `SHA256:` and the hex SHA-256 of the raw
 ```bash
 openssl pkey -pubin -in report.json.pub -outform DER | tail -c 32 | sha256sum
 ```
+
+## Recovery
+
+A `recover` operation restores a package revision into a DR profile's
+target and hands the system over, running (DRIM §8.3 `recovery` launch
+mode). The command names the revision (`parameters.revision`, with its
+`indexChecksum`) and the profile (`parameters.profile`, the profile's DRIM
+name). The package's own `manifest.yaml` says what to restore; the command's
+manifest adds the profiles and the gates (`spec.recovery.gates`) as the DR
+policy had them when the recovery was requested.
+
+### Recovery configuration
+
+```yaml
+recovery:
+  targets:
+    dr-site-frankfurt:          # the profile's DRIM name (parameters.profile)
+      project_id: <existing OpenStack project>   # or cloud: <clouds.yaml entry scoped to it>
+      external_network: public  # optional: route the recreated subnets to it
+      networks:                 # optional: attach to an existing network instead
+        backend: dr-backend     #   manifest network -> target network (name or id)
+      flavor_overrides:         # optional: component -> flavor
+        db-1: m1.xlarge
+      keep_on_failure: false    # keep what a failed or aborted run made
+  # The probe that checks startup gates from inside the target: an image with
+  # python3, bash, ssh and cloud-init, and a flavor for it. Required when the
+  # manifest has tcp or http startup gates.
+  probe_image: Rocky 9
+  probe_flavor: m1.small
+  boot_timeout: 600             # seconds a server has to boot
+  gate_poll_interval: 15        # 10-30: how often a waiting run re-reads the command
+  parallel_restores: 4          # default: parallel_disks
+```
+
+Without `recovery`, or without a target for the command's profile, the
+operation fails with `precondition-failed` before anything is made. The
+agent's OpenStack account needs a role in the target project (or use
+`cloud`). The project's quotas are not touched.
+
+### What a recovery does
+
+1. **Package.** `index.json` against `indexChecksum`, every small artifact's
+   size and SHA-256, every disk present. A mismatch fails the operation with
+   `validation-failed` (the artifact in the event's detail) before anything
+   is made in the target.
+2. **Gates `before-transfer`.**
+3. **Transfer.** Each disk streams from the store into Glance, its SHA-256
+   checked on the way (§8.1), then a volume is made from each, named
+   `<component>-disk-<n>`.
+4. **Gates `after-restore`.**
+5. **Network.** Each manifest network is recreated under its own name with
+   the captured CIDR and gateway, or with the profile's `subnet` for it
+   (`from-profile` addressing), or replaced by the target's mapped network.
+   Recreated subnets get a router to `external_network` when the target
+   names one; without it they are unrouted and routing is part of the
+   hand-over. Security groups are recreated under their own names with the
+   captured rules, ingress and egress, `remoteRef` mapped to the recreated
+   group and literal CIDRs mapped to the renumbered subnet where it moved.
+   Each interface gets a port at its captured address when that is free
+   and inside the subnet, else one from DHCP.
+6. **Boot.** Servers, named after their components, boot level by level of
+   the `depends-on` graph, `bootOrder` breaking ties (§6.4); a cycle is
+   refused. Before a level boots, the startup gates on its edges must pass:
+   the probe VM (on every network, in a group every recovered port admits
+   while the run lasts) tries the gate's `target` (`tcp`: a connect;
+   `http`: any 2xx/3xx) until it answers. `from: <component>` is honoured
+   when that component boots in an earlier level: the probe then runs the
+   check there over SSH with the run's throwaway key, which only that
+   component's server is booted with. Otherwise, including `from:
+   dr-service`, the probe checks from itself. A gate that does not pass
+   within its `timeoutSeconds` (600 by default), or whose probe fails, fails
+   the recovery with `precondition-failed`, the dependent component in the
+   detail, and the dependent is never created (§6.4). `check: none` is
+   logged and not waited for; a `script` gate is refused up front.
+7. **Gates `before-applications`, then `before-handover`.** The agent does
+   not run the application checks of a recovery: the `before-applications`
+   gate is where people run or confirm them.
+8. **Hand-over.** The probe, its ports, the admit/control groups (taken off
+   the recovered ports first), the run's key and the images are deleted.
+   The recovered servers, volumes, ports, networks, router and security
+   groups stay, running, and keep their `drim-recovery <operation>`
+   description or `drim-operation` metadata as provenance. No floating IPs
+   are allocated and DNS is not changed: cut-over is manual (§8.3). An image
+   that a volume still clones from (Ceph-backed Glance and Cinder) may
+   refuse to go; that is logged and left, named `drimr-<operation>-…`.
+
+### Gates
+
+At each position, each gate of `spec.recovery.gates` there, in order:
+
+1. the agent posts `state-changed` `{state: WAITING_INPUT, instructionsRef:
+   manifest:gates/<id>}`; Waldur opens the gate and people approve, confirm
+   or complete it there;
+2. every `gate_poll_interval` seconds the agent re-reads the command and
+   finds the gate in its `gates` section:
+   - `cleared`: it posts `state-changed` `{state: RUNNING}` and goes on;
+   - `timed-out` (or the operation already ended): Waldur has failed the
+     operation with `input-timeout`; the agent stops, posts nothing more,
+     and tears down;
+   - `parameters.abortRequested`: it tears down and posts `aborted`.
+
+If Waldur shows neither for `timeoutSeconds` plus ten minutes, the agent
+fails the recovery itself with `input-timeout`. A secret gate is just
+another wait: custodians act on the target and confirm in Waldur; no secret
+value passes through the agent or Waldur.
+
+The events of a recovery with an approval gate before the transfer and a
+manual step before the hand-over:
+
+```text
+accepted
+started              stage=restore
+progress             stage=verify   artifact=…, step=reading
+state-changed        WAITING_INPUT  instructionsRef=manifest:gates/<approval>
+state-changed        RUNNING
+progress             stage=restore  component, artifact, step=preparing|reading|stored, bytes, items
+progress             stage=verify   component=<dependent>, items   (while a startup gate waits)
+progress             stage=restore  itemsDone/itemsTotal (servers up)
+state-changed        WAITING_INPUT  instructionsRef=manifest:gates/<manual>
+state-changed        RUNNING
+progress             stage=cleanup  (hand-over)
+progress             stage=restore  step=finalizing, itemsDone/itemsTotal = components recovered
+completed
+```
+
+### Failure and cleanup
+
+A recovery that fails or is aborted before the hand-over deletes what it
+made (servers, ports, volumes, images, groups, router, networks, key),
+unless the target sets `keep_on_failure: true`. Networks a target maps are
+never deleted. A recovery the agent finds interrupted (`RUNNING` or
+`WAITING_INPUT` when it starts) is cleaned up the same way, by its markers
+in the target project, and reported failed.
+
+### Schema
+
+Packages backed up from a policy with gates carry `spec.recovery` in their
+manifest, and each package ships the schema at `schema_path`. Point
+`schema_path` at a DRIM v1beta1 schema that defines `spec.recovery`
+(`$defs.recovery` and `$defs.recoveryGate`, as in the current drim-spec
+draft): with an older one, `spec` refuses the extra property and a
+validation's `manifest-schema` check of such a package fails.
 
 ## Running
 

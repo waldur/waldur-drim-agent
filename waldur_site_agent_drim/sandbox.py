@@ -31,7 +31,7 @@ VOLUME_TIMEOUT = 60 * 60
 DELETE_TIMEOUT = 10 * 60
 BUSY_VOLUME = ("in-use", "attaching", "detaching", "reserved", "creating", "downloading")
 # In the order teardown deletes them.
-KINDS = ("servers", "ports", "volumes", "images", "groups", "networks", "keypairs", "projects")
+KINDS = ("servers", "ports", "volumes", "images", "groups", "routers", "networks", "keypairs", "projects")
 
 
 def marker(operation: str) -> str:
@@ -78,6 +78,7 @@ class Sandbox:
         self.domain_id, self.role = domain_id, role
         self.operation = operation
         self.marker = marker(operation)
+        self.name_prefix = prefix(operation)
         self.metadata = {"drim-operation": operation}
         self._admin: Any = None
         self.conn: Any = None
@@ -197,9 +198,17 @@ class Sandbox:
     # --- network -------------------------------------------------------
 
     def create_network(
-        self, name: str, cidr: str, allocation_pools: Optional[list[dict[str, str]]] = None
+        self,
+        name: str,
+        cidr: str,
+        allocation_pools: Optional[list[dict[str, str]]] = None,
+        gateway_ip: Optional[str] = None,
     ) -> tuple[str, str]:
-        """An isolated network: no router, no gateway; returns network and subnet."""
+        """A network with one subnet; returns network and subnet.
+
+        Without ``gateway_ip`` (a validation's networks) the subnet has no
+        gateway: nothing routes in or out.
+        """
         network = self.conn.network.create_network(name=name, description=self.marker)
         attrs: dict[str, Any] = {
             "network_id": network.id,
@@ -207,7 +216,7 @@ class Sandbox:
             "description": self.marker,
             "ip_version": 4,
             "cidr": cidr,
-            "gateway_ip": None,
+            "gateway_ip": gateway_ip,
             "enable_dhcp": True,
         }
         if allocation_pools:
@@ -218,6 +227,34 @@ class Sandbox:
             self.conn.network.delete_network(network.id, ignore_missing=True)
             raise
         return network.id, subnet.id
+
+    def find_network(self, name_or_id: str) -> tuple[str, str, str]:
+        """An existing network: its id, its first IPv4 subnet and that subnet's CIDR."""
+        network = self.conn.network.find_network(name_or_id, ignore_missing=False)
+        for subnet in self.conn.network.subnets(network_id=network.id):
+            if int(subnet.ip_version or 4) == 4:  # noqa: PLR2004
+                return network.id, subnet.id, subnet.cidr
+        msg = f"network {name_or_id} has no IPv4 subnet"
+        raise LookupError(msg)
+
+    def create_router(self, name: str, external_network: str) -> str:
+        """A router with its gateway on ``external_network``."""
+        external = self.conn.network.find_network(external_network, ignore_missing=False)
+        router = self.conn.network.create_router(
+            name=name,
+            description=self.marker,
+            external_gateway_info={"network_id": external.id},
+        )
+        return router.id
+
+    def add_router_interface(self, router_id: str, subnet_id: str) -> None:
+        """Attach a subnet to a router, at the subnet's gateway address."""
+        # Positional: the keyword is subnet_id in older SDKs, subnet in newer.
+        self.conn.network.add_interface_to_router(router_id, subnet_id)
+
+    def set_port_groups(self, port_id: str, groups: list[str]) -> None:
+        """Replace a port's security groups."""
+        self.conn.network.update_port(port_id, security_groups=groups)
 
     def create_security_group(self, name: str) -> str:
         """An empty group: Neutron's default egress rules are removed."""
@@ -397,6 +434,18 @@ class Sandbox:
         """Delete a security group."""
         self.conn.network.delete_security_group(group_id, ignore_missing=True)
 
+    def delete_router(self, router_id: str) -> None:
+        """Detach a router from its subnets, then delete it."""
+        router = self.conn.network.find_router(router_id, ignore_missing=True)
+        if router is None:
+            return
+        for port in list(
+            self.conn.network.ports(device_id=router_id, device_owner="network:router_interface")
+        ):
+            for fixed in port.fixed_ips or []:
+                self.conn.network.remove_interface_from_router(router, fixed["subnet_id"])
+        self.conn.network.delete_router(router_id, ignore_missing=True)
+
     def delete_network(self, network_id: str) -> None:
         """Delete a network with its subnets."""
         self.conn.network.delete_network(network_id, ignore_missing=True)
@@ -413,7 +462,7 @@ class Sandbox:
         left["keypairs"] = [
             k.name
             for k in self.conn.compute.keypairs()
-            if k.name.startswith(prefix(self.operation))
+            if k.name.startswith(self.name_prefix)
         ]
         for kind in KINDS[:-1]:
             for resource_id in left[kind]:
@@ -437,6 +486,7 @@ class Sandbox:
             "volumes": self.delete_volume,
             "images": self.delete_image,
             "groups": self.delete_group,
+            "routers": self.delete_router,
             "networks": self.delete_network,
             "keypairs": self.delete_keypair,
             "projects": self.delete_project,
@@ -455,7 +505,7 @@ class Sandbox:
         ``everything``: all that the (run's own) project holds, including the
         default security group Neutron made in it.
         """
-        name = prefix(self.operation)
+        name = self.name_prefix
         found: dict[str, list[str]] = {kind: [] for kind in KINDS}
         if everything:
             net = self.conn.network
@@ -468,6 +518,7 @@ class Sandbox:
             found["volumes"] = [v.id for v in self.conn.block_storage.volumes()]
             found["images"] = [i.id for i in self.conn.image.images(owner=self.project_id)]
             found["groups"] = [g.id for g in net.security_groups(project_id=self.project_id)]
+            found["routers"] = [r.id for r in net.routers(project_id=self.project_id)]
             found["networks"] = [n.id for n in net.networks(project_id=self.project_id)]
             return found
         found["keypairs"] = [
@@ -497,7 +548,44 @@ class Sandbox:
             for g in net.security_groups(project_id=self.project_id)
             if g.description == self.marker
         ]
+        found["routers"] = [
+            r.id for r in net.routers(project_id=self.project_id) if r.description == self.marker
+        ]
         found["networks"] = [
             n.id for n in net.networks(project_id=self.project_id) if n.description == self.marker
         ]
         return found
+
+
+class RecoveryTarget(Sandbox):
+    """The project a recovery restores into: an existing one, never made here.
+
+    What the recovery makes carries ``drim-recovery <operation>`` (and the
+    ``drim-operation`` metadata) like a validation's does, so ``leftovers``
+    finds a dead run's resources; what is handed over keeps the marker as
+    provenance. Temporary resources are named ``drimr-<first 8>-``.
+    """
+
+    def __init__(self, operation: str, cloud: str, **kwargs: Any) -> None:
+        """Remember where to work; ``open`` connects."""
+        super().__init__(operation, cloud, **kwargs)
+        self.marker = recovery_marker(operation)
+        self.name_prefix = recovery_prefix(operation)
+
+    def open(self) -> Optional[str]:
+        """Connect to the target project; returns None (it is not ours)."""
+        if not (self.scoped_cloud or self.project_id):
+            msg = "a recovery target names its project_id or a scoped cloud"
+            raise ValueError(msg)
+        super().open()
+        return None
+
+
+def recovery_marker(operation: str) -> str:
+    """The description of what a recovery makes."""
+    return f"drim-recovery {operation}"
+
+
+def recovery_prefix(operation: str) -> str:
+    """The name prefix of a recovery's temporary resources."""
+    return f"drimr-{operation[:8]}-"

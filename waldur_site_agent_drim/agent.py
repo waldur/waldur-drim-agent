@@ -21,7 +21,7 @@ from typing import Any, Callable, Optional
 
 from waldur_site_agent_drim import api as api_module
 from waldur_site_agent_drim import config as config_module
-from waldur_site_agent_drim import package, sandbox, signing, validate
+from waldur_site_agent_drim import package, recover, sandbox, signing, validate
 from waldur_site_agent_drim.backup import Aborted, Backup, Precondition
 from waldur_site_agent_drim.cloud import Cloud, RbdReader
 
@@ -52,8 +52,11 @@ class Agent:
         cloud_factory: Optional[Callable[[str], Any]] = None,
         s3_factory: Optional[Callable[..., Any]] = None,
         sandbox_factory: Optional[Callable[..., Any]] = None,
+        recovery_factory: Optional[Callable[..., Any]] = None,
+        sleep: Optional[Callable[[float], None]] = None,
+        clock: Optional[Callable[[], float]] = None,
     ) -> None:
-        """Set up from the configuration; the factories are for tests."""
+        """Set up from the configuration; the factories, sleep and clock are for tests."""
         self.config = config
         self.api = api or api_module.WaldurDR(
             config.waldur_api_url, config.waldur_api_token, config.waldur_verify_ssl
@@ -61,6 +64,9 @@ class Agent:
         self.cloud_factory = cloud_factory or Cloud
         self.s3_factory = s3_factory or package.s3_client
         self.sandbox_factory = sandbox_factory or self._sandbox
+        self.recovery_factory = recovery_factory or self._recovery_target
+        self.sleep = sleep or time.sleep
+        self.clock = clock
         # Operations this process has started; any other running one was
         # interrupted by a restart.
         self.started: set[str] = set()
@@ -71,7 +77,7 @@ class Agent:
         for operation in self.api.pending():
             uuid = operation["uuid"]
             state = str(operation["state"]).upper()
-            if state == "RUNNING" and uuid not in self.started:
+            if state in ("RUNNING", "WAITING_INPUT") and uuid not in self.started:
                 self._fail_interrupted(operation)
             elif state == "PENDING":
                 self.execute(operation)
@@ -83,13 +89,34 @@ class Agent:
     def _fail_interrupted(self, operation: dict[str, Any]) -> None:
         emit = api_module.Emitter(self.api, operation["uuid"], operation["last_seq"])
         logger.warning("Operation %s was interrupted; reporting it failed", operation["uuid"])
-        if str(operation.get("operation") or "") == "validate" and self.config.validation:
-            # The restored copy of a run that died with the agent.
-            try:
+        kind = str(operation.get("operation") or "")
+        try:
+            if kind == "validate" and self.config.validation:
+                # The restored copy of a run that died with the agent.
                 self.cleanup(operation["uuid"])
-            except Exception:
-                logger.exception("Could not clean up after operation %s", operation["uuid"])
+            elif kind == "recover" and self.config.recovery:
+                self._cleanup_recovery(operation["uuid"])
+        except Exception:
+            logger.exception("Could not clean up after operation %s", operation["uuid"])
         emit("failed", reasonCode="internal-error")
+
+    def _cleanup_recovery(self, uuid: str) -> None:
+        """What an interrupted recovery made: deleted, unless the target keeps it."""
+        command = self.api.command(uuid)
+        target = self._target(command)
+        if target.keep_on_failure:
+            logger.warning("Keeping what the interrupted recovery %s made (keep_on_failure)", uuid)
+            return
+        box = self.recovery_factory(command["taskId"], target)
+        box.open()
+        found = box.leftovers()
+        found.pop("projects", None)
+        logger.info(
+            "Recovery %s left %s",
+            uuid,
+            ", ".join(f"{len(v)} {k}" for k, v in found.items() if v) or "nothing",
+        )
+        validate.teardown(box, found)
 
     def _sandbox(self, operation: str) -> sandbox.Sandbox:
         settings = self.config.validation
@@ -103,6 +130,50 @@ class Agent:
             scoped_cloud=settings.cloud,
             domain_id=settings.domain_id,
             role=settings.member_role,
+        )
+
+    def _recovery_target(self, operation: str, target: config_module.RecoveryTargetConfig) -> sandbox.RecoveryTarget:
+        return sandbox.RecoveryTarget(
+            operation,
+            self.config.openstack.cloud,
+            project_id=target.project_id,
+            scoped_cloud=target.cloud,
+        )
+
+    def _target(self, command: dict[str, Any]) -> config_module.RecoveryTargetConfig:
+        """The configured target of the command's DR profile."""
+        settings = self.config.recovery
+        if settings is None:
+            msg = "recovery is not configured"
+            raise Precondition(msg)
+        profile = (command.get("parameters") or {}).get("profile")
+        if not profile:
+            msg = "the recover command names no DR profile"
+            raise Precondition(msg)
+        target = settings.targets.get(str(profile))
+        if target is None:
+            msg = f"no recovery target is configured for the DR profile {profile!r}"
+            raise Precondition(msg)
+        return target
+
+    def _recovery(
+        self, command: dict[str, Any], emit: Callable[..., Any], uuid: str
+    ) -> recover.Recovery:
+        target = self._target(command)
+        settings = self.config.recovery
+        assert settings is not None  # noqa: S101 — _target checked it
+        s3 = self._s3(command)
+        return recover.Recovery(
+            command,
+            self.recovery_factory(command["taskId"], target),
+            s3,
+            emit,
+            lambda: self.api.command(uuid),
+            settings,
+            target,
+            settings.parallel_restores or self.config.parallel_disks,
+            sleep=self.sleep,
+            clock=self.clock,
         )
 
     def cleanup(self, operation: str) -> dict[str, list[str]]:
@@ -173,7 +244,7 @@ class Agent:
         command = self.api.command(uuid)
         kind = command.get("operation")
         emit("accepted")
-        emit("started", stage="restore" if kind == "validate" else "snapshot")
+        emit("started", stage="restore" if kind in ("validate", "recover") else "snapshot")
 
         def abort() -> bool:
             return bool(self.api.command(uuid)["parameters"].get("abortRequested"))
@@ -189,6 +260,11 @@ class Agent:
                     summary["revision"],
                     summary["verdict"],
                 )
+                return
+            if kind == "recover":
+                recovered = self._recovery(command, emit, uuid).run()
+                emit("completed")
+                logger.info("Operation %s completed: recovered %s", uuid, recovered)
                 return
             if kind != "backup":
                 msg = f"this DR service cannot {kind} yet"
@@ -210,6 +286,14 @@ class Agent:
             emit("package-stored", **stored)
         except Aborted:
             emit("aborted")
+            return
+        except recover.Ended as e:
+            # Waldur has failed the operation already; nothing more to say.
+            logger.warning("Operation %s: %s", uuid, e)
+            return
+        except recover.RecoveryFailed as e:
+            logger.warning("Operation %s: %s", uuid, e)
+            emit("failed", reasonCode=e.reason, **({"detail": e.detail} if e.detail else {}))
             return
         except (Precondition, LookupError) as e:
             logger.warning("Operation %s: %s", uuid, e)
