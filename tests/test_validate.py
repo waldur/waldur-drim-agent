@@ -140,8 +140,8 @@ class ReadableS3(FakeS3):
 
 
 def plan_of(user_data):
-    content = re.search(r"probe\.json\n.*\n.*\n    content: (\S+)", user_data).group(1)
-    return json.loads(base64.b64decode(content))["checks"]
+    content = re.search(r"plan\.json\n.*\n.*\n    content: (\S+)", user_data).group(1)
+    return json.loads(base64.b64decode(content))
 
 
 class FakeSandbox:
@@ -153,16 +153,19 @@ class FakeSandbox:
         self.kinds = {}
         self.servers = {}
         self.ports = {}
+        self.volume_gib = {}
         self.uploaded = {}
         self.rules = []
-        # (probe, row) -> {"outcome": …, "status": …}
-        self.answer = lambda probe, row: {
-            "outcome": "timeout" if row["expect"] == "blocked" else "open",
-            "status": 200 if row["kind"] == "http" else None,
-        }
-        self.console_text = "\nCentOS Stream 9\ndb-1 login: "
+        self.quotas = None
+        self.keys = []
+        self.console_text = "\nRocky Linux 9\ndb-1 login: "
         self.fail_server_after = None
         self.on_server = None
+        # What the guests answer, per component.
+        self.listening = {"web-1": {22, 80}, "db-1": {22, 5432}}
+        self.reachable = True
+        self.key_accepted = True
+        self.answer = None  # (row, component) -> {"rc":…, "out":…} overrides
 
     def _id(self, kind):
         self.counter += 1
@@ -171,14 +174,26 @@ class FakeSandbox:
         self.kinds[value] = kind
         return value
 
-    def flavor_id(self, name):
-        return f"flavor-{name}"
+    def open(self):
+        return self._id("project")
+
+    def set_quotas(self, **limits):
+        self.quotas = limits
+
+    def flavor(self, name):
+        return f"flavor-{name}", 1, 2048
 
     def smallest_flavor(self, cpu, ram_mib):
-        return f"flavor-{cpu}-{ram_mib}"
+        return f"flavor-{cpu}-{ram_mib}", cpu, ram_mib
 
     def image_id(self, name):
         return f"glance-{name}"
+
+    def create_keypair(self, name, public_key):
+        self.keys.append(public_key)
+        self.made.append(name)
+        self.kinds[name] = "keypair"
+        return name
 
     def create_network(self, name, cidr, pools=None):
         self.cidr = cidr
@@ -208,37 +223,93 @@ class FakeSandbox:
         return size
 
     def create_volume(self, name, image_id, size_gib):
-        return self._id("volume")
+        volume = self._id("volume")
+        self.volume_gib[volume] = size_gib
+        return volume
 
-    def create_server(self, name, flavor_id, ports, volumes=None, image_id=None, user_data=None):
+    def create_server(self, name, flavor_id, ports, volumes=None, image_id=None, user_data=None, key_name=None):
         if self.fail_server_after is not None and len(self.servers) >= self.fail_server_after:
             raise RuntimeError("nova went away")
         if self.on_server:
             self.on_server()
         server = self._id("server")
-        self.servers[server] = {"name": name, "volumes": volumes, "user_data": user_data, "ports": ports}
+        self.servers[server] = {
+            "name": name, "volumes": volumes, "user_data": user_data, "ports": ports, "key_name": key_name,
+        }
         return server
 
     def server_status(self, server_id):
         return "ACTIVE"
 
+    def _component(self, host):
+        for server in self.servers.values():
+            if server["user_data"]:
+                continue
+            for port in server["ports"]:
+                if self.ports[port][1] == host:
+                    return server["name"].split("-", 2)[2], server
+        return None, None
+
+    def _guest(self, row):
+        component, server = self._component(row["host"]) if row["host"] else ("dr-service", None)
+        if self.answer:
+            found = self.answer(row, component)
+            if found is not None:
+                return found
+        kind = row["kind"]
+        if kind == "unit":
+            return {"rc": 0, "out": "active"}
+        if kind == "disks":
+            sizes = [self.volume_gib[v] * 1024**3 for v in server["volumes"]]
+            return {"rc": 0, "out": "\n".join(f"{s} disk" for s in sizes) + "\n67108864 rom"}
+        if kind == "listening":
+            return {"rc": 0, "out": "\n".join(
+                f"LISTEN 0 128 0.0.0.0:{p} 0.0.0.0:*" for p in sorted(self.listening.get(component, ())))}
+        if kind == "tcp":
+            target = next(
+                (c for c, ports in self.listening.items() if row["port"] in ports and f"/{row['port']}'" in row["script"]),
+                None,
+            )
+            if row["expect"] == "blocked":
+                return {"rc": 0, "out": "timeout"}
+            return {"rc": 0, "out": "open" if target else "refused"}
+        if kind == "http":
+            return {"rc": 0, "out": "200 0"}
+        if kind == "isolation":
+            return {"rc": 0, "out": "leaks=0"}
+        if kind == "script":
+            return {"rc": 0, "out": ""}
+        raise AssertionError(kind)
+
     def console(self, server_id):
         server = self.servers[server_id]
         if not server["user_data"]:
             return self.console_text
-        probe = server["name"].split("-probe-", 1)[1]
+        plan = plan_of(server["user_data"])
         lines = ["Rocky Linux 9", "DRIM-PROBE"]
-        for row in plan_of(server["user_data"]):
-            lines.append("DRIM-RESULT " + json.dumps({"i": row["i"], **self.answer(probe, row)}))
+        for row in plan["access"]:
+            ok = self.reachable and self.key_accepted
+            lines.append("DRIM-CHECK " + json.dumps(
+                {"i": row["i"], "rc": 0 if ok else 1, "out": "ok" if ok else ("auth" if self.reachable else "connect")}))
+        lines.append('DRIM-PHASE {"name":"access","seconds":3.5}')
+        for number, phase in enumerate(plan["phases"]):
+            for row in phase:
+                if row["host"] and not (self.reachable and self.key_accepted):
+                    lines.append("DRIM-CHECK " + json.dumps({"i": row["i"], "skipped": "no-access"}))
+                    continue
+                lines.append("DRIM-CHECK " + json.dumps({"i": row["i"], **self._guest(row)}))
+            lines.append(f'DRIM-PHASE {{"name":"phase-{number}","seconds":{number + 1}.0}}')
         lines.append("DRIM-DONE")
         return "\n".join(lines)
 
     def delete(self, kind, resource_id):
         self.deleted.append(resource_id)
 
+    def find_project(self):
+        return "fake-project-99"
+
     def leftovers(self):
-        return {"servers": ["fake-server-9"], "ports": [], "volumes": ["fake-volume-8"],
-                "images": [], "groups": [], "networks": []}
+        return {"servers": ["fake-server-9"], "volumes": ["fake-volume-8"]}
 
 
 @pytest.fixture
@@ -261,7 +332,7 @@ def setup(key_path):
         waldur_api_url="http://waldur/api/",
         waldur_api_token="t",
         stores=[StoreConfig(uuid="st1", bucket="drim-packages", access_key="k", secret_key="s")],
-        validation=ValidationConfig(project_id="proj", probe_image="Rocky 9", probe_flavor="m1.small"),
+        validation=ValidationConfig(probe_image="Rocky 9", probe_flavor="m1.small"),
         signing_key_path=key_path,
     )
     s3 = ReadableS3()
@@ -307,8 +378,9 @@ def levels(waldur):
     return {lv["level"]: lv["verdict"] for lv in summary(waldur)["levels"]}
 
 
-def test_a_package_restores_and_passes_all_four_levels(setup):
-    make, s3, boxes, stored, _ = setup
+def test_a_package_restores_into_a_new_tenant_and_passes_all_four_levels(setup):
+    make, s3, boxes, stored, config = setup
+    config.validation.guest_units = {"*": ["demo-listener"]}
     agent, waldur = make()
     agent.poll()
     names = [e["event"] for e in waldur.events]
@@ -328,34 +400,49 @@ def test_a_package_restores_and_passes_all_four_levels(setup):
         "checksum": "passed",
         "manifest-schema": "skipped",
         "vm-running db-1": "passed",
+        "guest-access db-1": "passed",
         "vm-running web-1": "passed",
+        "guest-access web-1": "passed",
+        "unit db-1 demo-listener": "passed",
+        "disks db-1": "passed",
+        "listening db-1:5432": "passed",
+        "unit web-1 demo-listener": "passed",
+        "disks web-1": "passed",
+        "listening web-1:80": "passed",
         "tcp web-1 -> db-1:5432": "passed",
         "tcp db-1 -/-> web-1:22": "passed",
         "http dr-service -> web-1:80/health": "passed",
-        "script db-1": "skipped",
+        "script db-1": "passed",
+        "isolation web-1": "passed",
+        "isolation db-1": "passed",
     }
-    assert result["executed"] == 6
+    assert result["executed"] == 17
     assert result["tornDown"] is True
-    assert all(isinstance(lv["durationSeconds"], float) for lv in result["levels"])
-    # The captured addresses were asked for; source addressing keeps them.
     vm_running = [c for c in result["checks"] if c["name"] == "vm-running db-1"][0]
     assert vm_running["modeAchieved"] == "preserve"
     box = boxes[0]
+    # A project of its own, sized for the run, with a throwaway key.
+    assert box.kinds[box.made[0]] == "project"
+    assert box.quotas["instances"] == 2 + 1 + 2
+    assert box.quotas["volumes"] == 3 + 2
+    assert box.keys[0].startswith("ssh-ed25519 ")
     assert box.cidr == "10.90.0.0/24"
     assert {"start": "10.90.0.2", "end": "10.90.0.19"} in box.pools
-    # Every disk streamed raw into Glance, verified on the way.
     index = stored["index"]["artifacts"]
     raw_sizes = sorted(e["uncompressedSizeBytes"] for p, e in index.items() if p.endswith(("disk-0", "disk-1")))
     assert sorted(box.uploaded.values()) == raw_sizes
-    # db-1 (boot order 10) boots before web-1, root volume first.
     restored = [s for s in box.servers.values() if not s["user_data"]]
-    assert [s["name"].rsplit("-", 2)[-2:] for s in restored][0] == ["db", "1"]
+    assert restored[0]["name"].endswith("db-1")
     assert len(restored[0]["volumes"]) == 2
-    # The control probe runs before the component probes (§8.2a).
-    probes = [s["name"].split("-probe-")[1] for s in box.servers.values() if s["user_data"]]
-    assert probes[0] == "dr-service"
-    assert sorted(probes[1:]) == ["db-1", "web-1"]
-    # The remoteRef maps to the recreated group; the literal range is kept.
+    assert all(s["key_name"] == box.made[1] for s in restored)
+    # One probe, holding the run's private key, checks from the sources.
+    probes = [s for s in box.servers.values() if s["user_data"]]
+    assert len(probes) == 1
+    assert "plan.json" in probes[0]["user_data"]
+    plan = plan_of(probes[0]["user_data"])
+    flow = [r for r in plan["phases"][1] if r["kind"] == "tcp" and r["expect"] == "reachable"][0]
+    web_ip = [p[1] for p in box.ports.values() if p[0].endswith("web-1-0")][0]
+    assert flow["host"] == web_ip  # run on web-1, the check's source
     assert sorted(box.deleted) == sorted(box.made)
     report = result["report"]
     assert report["path"] == f"validations/{VALIDATE_TASK}/report.json"
@@ -382,18 +469,28 @@ def test_the_report_is_signed_and_verifies_with_its_public_key(setup):
     groups = {g["name"]: g for g in report["securityGroups"]}
     assert groups["db-tier"] == {"name": "db-tier", "faithful": 2, "degraded": 1, "dropped": 0}
     assert "index-checksum" in verdicts(waldur)
-    # The package's index is untouched.
-    assert s3.objects[f"sys/{stored['revision']}/index.json"]
+
+
+def test_the_manifest_is_checked_against_the_schema_and_can_fail(setup, tmp_path):
+    make, _, _, _, config = setup
+    schema = tmp_path / "schema.json"
+    schema.write_text(json.dumps({"type": "object", "required": ["apiVersion", "spec"]}))
+    config.schema_path = str(schema)
+    agent, waldur = make()
+    agent.poll()
+    assert verdicts(waldur)["manifest-schema"] == "passed"
+    schema.write_text(json.dumps({"type": "object", "required": ["notInTheManifest"]}))
+    agent, waldur = make()
+    agent.poll()
+    assert verdicts(waldur)["manifest-schema"] == "failed"
+    assert summary(waldur)["verdict"] == "failed"
 
 
 def test_a_failing_application_check_fails_the_verdict_not_the_operation(setup):
     make, _, boxes, _, _ = setup
 
     def configure(box):
-        box.answer = lambda probe, row: {
-            "outcome": "open" if row["expect"] == "reachable" else "timeout",
-            "status": 500 if row["kind"] == "http" else None,
-        }
+        box.answer = lambda row, component: {"rc": 0, "out": "500 0"} if row["kind"] == "http" else None
 
     agent, waldur = make(configure=configure)
     agent.poll()
@@ -404,21 +501,28 @@ def test_a_failing_application_check_fails_the_verdict_not_the_operation(setup):
     assert sorted(boxes[0].deleted) == sorted(boxes[0].made)
 
 
+def test_a_failing_script_check_fails(setup):
+    make, _, _, _, _ = setup
+
+    def configure(box):
+        box.answer = lambda row, component: {"rc": 1, "out": "sha256sum: WARNING"} if row["kind"] == "script" else None
+
+    agent, waldur = make(configure=configure)
+    agent.poll()
+    assert verdicts(waldur)["script db-1"] == "failed"
+
+
 def test_a_negative_check_without_a_listener_is_inconclusive(setup):
     make, _, _, _, _ = setup
 
     def configure(box):
-        def answer(probe, row):
-            # Nothing listens on 22: the control probe is not let in either.
-            if row["port"] == 22:
-                return {"outcome": "timeout", "status": None}
-            return {"outcome": "open", "status": 200 if row["kind"] == "http" else None}
-
-        box.answer = answer
+        box.listening["web-1"] = {80}  # nothing on 22
 
     agent, waldur = make(configure=configure)
     agent.poll()
     assert verdicts(waldur)["tcp db-1 -/-> web-1:22"] == "inconclusive"
+    # 22 is only named by the negative: no listening verdict of its own.
+    assert "listening web-1:22" not in verdicts(waldur)
     assert levels(waldur)["connectivity"] == "inconclusive"
     assert summary(waldur)["verdict"] == "inconclusive"
     assert waldur.events[-1]["event"] == "completed"
@@ -428,14 +532,45 @@ def test_a_negative_check_that_connects_fails(setup):
     make, _, _, _, _ = setup
 
     def configure(box):
-        box.answer = lambda probe, row: {"outcome": "open", "status": 200 if row["kind"] == "http" else None}
+        box.answer = lambda row, component: {"rc": 0, "out": "open"} if row["kind"] == "tcp" else None
 
     agent, waldur = make(configure=configure)
     agent.poll()
     assert verdicts(waldur)["tcp db-1 -/-> web-1:22"] == "failed"
 
 
-def test_a_silent_console_is_inconclusive(setup, monkeypatch):
+def test_a_positive_check_to_a_closed_port_fails(setup):
+    make, _, _, _, _ = setup
+
+    def configure(box):
+        box.listening["db-1"] = {22}
+
+    agent, waldur = make(configure=configure)
+    agent.poll()
+    assert verdicts(waldur)["listening db-1:5432"] == "failed"
+    assert verdicts(waldur)["tcp web-1 -> db-1:5432"] == "failed"
+
+
+def test_a_guest_that_rejects_the_key_is_inconclusive(setup):
+    make, _, _, _, _ = setup
+
+    def configure(box):
+        box.key_accepted = False
+
+    agent, waldur = make(configure=configure)
+    agent.poll()
+    found = verdicts(waldur)
+    assert found["guest-access db-1"] == "inconclusive"
+    assert found["vm-running db-1"] == "passed"  # its console showed a login prompt
+    assert found["disks db-1"] == "inconclusive"
+    assert found["tcp web-1 -> db-1:5432"] == "inconclusive"
+    assert found["http dr-service -> web-1:80/health"] == "passed"  # from the probe itself
+    assert summary(waldur)["verdict"] == "inconclusive"
+    reasons = [c for c in summary(waldur)["checks"] if c["name"] == "guest-access db-1"]
+    assert reasons
+
+
+def test_a_silent_console_is_settled_by_ssh(setup, monkeypatch):
     make, _, _, _, _ = setup
     monkeypatch.setattr(validate, "SILENT_CONSOLE_SECONDS", 0)
     monkeypatch.setattr(validate, "POLL_SECONDS", 0)
@@ -445,7 +580,55 @@ def test_a_silent_console_is_inconclusive(setup, monkeypatch):
 
     agent, waldur = make(application=False, configure=configure)
     agent.poll()
+    assert verdicts(waldur)["vm-running db-1"] == "passed"
+
+    def unreachable(box):
+        box.console_text = ""
+        box.reachable = False
+
+    agent, waldur = make(application=False, configure=unreachable)
+    agent.poll()
     assert verdicts(waldur)["vm-running db-1"] == "inconclusive"
+
+
+def test_a_missing_disk_and_an_inactive_unit_fail(setup):
+    make, _, _, _, config = setup
+    config.validation.guest_units = {"db-1": ["postgresql"]}
+
+    def configure(box):
+        def answer(row, component):
+            if row["kind"] == "disks" and component == "db-1":
+                return {"rc": 0, "out": "10737418240 disk\n67108864 rom"}
+            if row["kind"] == "unit":
+                return {"rc": 3, "out": "inactive"}
+            return None
+
+        box.answer = answer
+
+    agent, waldur = make(configure=configure)
+    agent.poll()
+    found = verdicts(waldur)
+    assert found["disks db-1"] == "failed"
+    assert found["disks web-1"] == "passed"
+    assert found["unit db-1 postgresql"] == "failed"
+    assert levels(waldur)["infrastructure"] == "failed"
+
+
+def test_a_restored_vm_reaching_outside_fails_isolation(setup):
+    make, _, boxes, _, _ = setup
+
+    def configure(box):
+        box.answer = lambda row, component: (
+            {"rc": 0, "out": "leaks=1"} if row["kind"] == "isolation" and component == "web-1" else None
+        )
+
+    agent, waldur = make(configure=configure)
+    agent.poll()
+    assert verdicts(waldur)["isolation web-1"] == "failed"
+    assert verdicts(waldur)["isolation db-1"] == "passed"
+    plan = plan_of([s for s in boxes[0].servers.values() if s["user_data"]][0]["user_data"])
+    isolation = [r for r in plan["phases"][1] if r["kind"] == "isolation"][0]
+    assert "1.1.1.1:443" in isolation["script"]
 
 
 def test_a_mid_run_failure_tears_everything_down(setup):
@@ -550,8 +733,9 @@ def test_the_newest_revision_is_validated_by_default_and_a_named_one_when_given(
 def test_cleanup_deletes_what_a_dead_run_left(setup):
     make, _, boxes, _, _ = setup
     agent, _ = make()
+    # The run's own project, found by name and marker, goes with its contents.
     assert agent.cleanup(VALIDATE_TASK) == {}
-    assert boxes[0].deleted == ["fake-server-9", "fake-volume-8"]
+    assert boxes[0].deleted == ["fake-project-99"]
 
 
 def test_verified_inflates_in_bounded_pieces_and_catches_a_bad_tail():

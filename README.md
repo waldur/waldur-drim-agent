@@ -140,45 +140,66 @@ not; controllers and computes do.
 
 ## Validation
 
-A `validate` operation restores a package revision in isolation, checks it
-and deletes everything again (DRIM §8). The revision is the command's
-`parameters.revision`, or the newest one in the store; the manifest restored
-is the package's own `manifest.yaml`. Four levels run in order, each timed:
+A `validate` operation restores a package revision into a **new tenant**,
+checks it there, and deletes the tenant again (DRIM §8). The revision is the
+command's `parameters.revision`, or the newest one in the store; the
+manifest restored is the package's own `manifest.yaml`.
 
-1. **package**: `index.json` against `parameters.indexChecksum` when Waldur
-   sends it, every small artifact's size and SHA-256, and every disk's
-   compressed and raw SHA-256 while it streams, decompressed, into a Glance
-   image. Checksums are checked on the artifact, before anything is restored
-   (§8.1): volumes are made only once every disk has checked out, and a
-   mismatch restores nothing. Glance's stored size is compared too, since a
-   short raw import has no integrity check of its own.
+Each run makes a project of its own, `drim-val-<first 8 of the operation>`.
+It gets quotas for exactly this run, networks with no router and no gateway
+(`isolation: strict`), the components' security groups recreated from
+`topology.securityGroups` (`remoteRef` mapped to the recreated groups), and
+a throwaway Ed25519 keypair. Restoring into a tenant that never held the
+infosystem is what shows the package restores anywhere.
+`validation.project_id` names an existing project to use instead.
+
+Four levels run in order, each timed, each made of checks that can fail:
+
+1. **package**:
+   - `index.json` against `parameters.indexChecksum` when Waldur sends it;
+   - every small artifact's size and SHA-256;
+   - the manifest against the DRIM schema (the one the package ships in
+     `representation-info/`, else `schema_path`);
+   - every disk's compressed and raw SHA-256, checked while it streams,
+     decompressed, into a Glance image.
+
+   Checksums are checked on the artifact before anything is restored (§8.1):
+   volumes are made only once every disk has checked out, and a mismatch
+   restores nothing. Glance's stored size is compared too, since a short raw
+   import has no integrity check of its own.
 2. **infrastructure**: a volume per disk; per VM a server booted from its
    root volume with the data volumes in disk order, on the smallest flavor
    that meets `requirements` (or `flavor_overrides`), level by level in
-   `bootOrder`. A VM passes when it is ACTIVE and its serial console shows a
-   booted guest (a `login:` prompt, cloud-init's "finished", or systemd
-   reaching the multi-user target). Kernel panics and emergency shells fail
-   it. A guest that writes nothing to its console is `inconclusive`.
-3. **connectivity**: the manifest's tcp checks, positive and negative, run by
-   probe VMs (`probe_image`, which needs python3 and cloud-init). The
-   components' security groups are recreated from `topology.securityGroups`,
-   with `remoteRef` mapped to the recreated groups. A probe stands in for a
-   check's `from` component: it gets that component's groups on that
-   component's networks. A *control* probe, which every restored port
-   admits, runs first and finds which targets listen. A negative check
-   (`expect: blocked`) passes only when its target is known to listen.
-   Otherwise it is `inconclusive`, never `passed` (§8.2a).
-4. **application**: the policy's `http` and `tcp` checks, from the control
-   probe or the named component. `script` checks are `skipped`: the service
-   has no access inside the guests.
+   `bootOrder`, with the run's keypair. Per VM:
+   - `vm-running`: ACTIVE and booted, which means a console marker (a
+     `login:` prompt, cloud-init's "finished", systemd's multi-user target)
+     or SSH reachable. A kernel panic or emergency shell fails it.
+   - `guest-access`: the guest took the run's key. cloud-init sees a new
+     instance and adds it; a guest that does not is `inconclusive`, and so
+     is every in-guest check on it.
+   - `unit`: each systemd unit in `guest_units` is active.
+   - `disks`: every disk is present at its size (`lsblk -b`).
+   - `listening`: each port a positive check targets is listening.
+3. **connectivity**:
+   - each tcp check runs **from its source VM**, over SSH, so the restored
+     security groups and their memberships apply exactly as at the source.
+     A negative check (`expect: blocked`) passes only when the target is
+     known to listen, from its own `listening` check or another source's
+     successful flow. Otherwise it is `inconclusive`, never `passed`
+     (§8.2a).
+   - `isolation`: no restored VM reaches the source's floating addresses or
+     gateways, or the `isolation_targets` outside.
+4. **application**: the policy's `http`, `tcp` and `script` checks, run on
+   the VM they name (`from`, `runOn`) or from the probe.
 
-The networks have no router and no gateway (`isolation: strict`). With
-`addressing: source` (the default) each one gets its captured CIDR, and each
-interface asks for its captured address, so literal-CIDR rules keep their
-meaning. Teardown runs on every exit path, including a failed check and an
-abort (§8.3). Every resource carries the operation (name prefix
-`drimv-<8 chars>-`, plus a description, metadata or image tag), so what a
-dead run left can be removed:
+The in-guest checks run from one probe VM (`probe_image`, which needs
+python3, ssh and cloud-init). It sits in a group that every restored port
+admits, holds the run's private key in its user-data, and reports results on
+its serial console. The key opens only this run's guests and dies with them.
+Teardown runs on every exit path, including a failed check and an abort
+(§8.3). Every resource carries the operation (name prefix
+`drimv-<8 chars>-`, plus a description, metadata or image tag), and the
+project its name and description, so what a dead run left can be removed:
 
 ```bash
 waldur_site_drim_agent -c drim-agent.yaml cleanup --operation <operation uuid>
@@ -230,18 +251,25 @@ runs it took part in.
 
 ```yaml
 validation:
-  project_id: <the validation project's id>
-  # cloud: drim-validation   # optional clouds.yaml entry scoped to it;
-  #                          # otherwise openstack.cloud is re-scoped
+  # project_id: <id>          # optional: an existing project instead of one per run
+  domain_id: default          # where the per-run project is made
+  member_role: member         # the agent user's role in it
   probe_image: Rocky 9
-  probe_flavor: m1.small
-  flavor_overrides: {}       # component name -> flavor
-  addressing: source         # or: ephemeral (numbered from network_cidr)
+  probe_flavor: 1vcpu-2gb
+  ssh_users: [rocky, cloud-user, almalinux, centos, ubuntu, debian, fedora]
+  guest_units: {"*": [demo-listener]}      # per component name, or "*"
+  isolation_targets: ["1.1.1.1:443", "8.8.8.8:53"]
+  flavor_overrides: {}        # component name -> flavor
+  addressing: source          # or: ephemeral (numbered from network_cidr)
   network_cidr: 10.199.0.0/24
-  boot_timeout: 900
-  parallel_restores: 4       # default: parallel_disks
+  boot_timeout: 600
+  guest_access_timeout: 300
+  parallel_restores: 4        # default: parallel_disks
 signing_key_path: /etc/drim-agent/signing.pem
 ```
+
+The agent's OpenStack account must be able to create and delete projects and
+assign roles (an admin), unless `project_id` is set.
 
 ### Signed evidence
 

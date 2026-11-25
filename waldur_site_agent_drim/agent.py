@@ -97,13 +97,25 @@ class Agent:
             msg = "validation is not configured"
             raise Precondition(msg)
         return sandbox.Sandbox(
-            operation, settings.project_id, self.config.openstack.cloud, settings.cloud
+            operation,
+            self.config.openstack.cloud,
+            project_id=settings.project_id,
+            scoped_cloud=settings.cloud,
+            domain_id=settings.domain_id,
+            role=settings.member_role,
         )
 
     def cleanup(self, operation: str) -> dict[str, list[str]]:
         """Delete what a validation run left; returns what could not be deleted."""
+        settings = self.config.validation
         box = self.sandbox_factory(operation)
-        found = box.leftovers()
+        if settings is not None and (settings.project_id or settings.cloud):
+            box.open()
+            found = box.leftovers()
+        else:
+            # The run's own project, and everything in it.
+            project = box.find_project()
+            found = {"projects": [project] if project else []}
         logger.info(
             "Operation %s left %s",
             operation,
@@ -150,6 +162,7 @@ class Agent:
             signer,
             settings,
             settings.parallel_restores or self.config.parallel_disks,
+            schema_path=self.config.schema_path,
         )
 
     def execute(self, operation: dict[str, Any]) -> None:

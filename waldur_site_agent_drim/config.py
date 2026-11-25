@@ -57,18 +57,20 @@ class RbdConfig(BaseModel):
 class ValidationConfig(BaseModel):
     """Where and how a package is restored to be validated (§8.3).
 
-    Everything a run makes lives in ``project_id``, on networks of its own
-    with no router, and is deleted on every exit path. ``cloud`` is a
-    ``clouds.yaml`` entry scoped to that project; without it the agent's own
-    cloud connection is re-scoped to the project, so its user needs a role
-    there.
+    Each run makes a project of its own (``drim-val-<operation>``) in
+    ``domain_id``, gives the agent's user ``member_role`` there, restores
+    into it on networks with no router, and deletes the project with
+    everything in it at the end. ``project_id`` (or ``cloud``, a
+    ``clouds.yaml`` entry scoped to a project) names an existing project to
+    use instead; then only what the run made is deleted.
     """
 
-    project_id: str
+    project_id: Optional[str] = None
     cloud: Optional[str] = None
-    # The probe VMs that run the reachability and application checks: an
-    # image with python3 and cloud-init (Rocky 9, say), and a flavor that
-    # boots it.
+    domain_id: str = "default"
+    member_role: str = "member"
+    # The probe VM that runs the checks: an image with python3, ssh and
+    # cloud-init (Rocky 9, say), and a flavor that boots it.
     probe_image: str
     probe_flavor: str
     # A component's flavor is the smallest one that meets its requirements;
@@ -80,8 +82,17 @@ class ValidationConfig(BaseModel):
     # numbers them from ``network_cidr`` instead.
     addressing: Literal["source", "ephemeral"] = "source"
     network_cidr: str = "10.199.0.0/24"
-    # Seconds a restored VM, or a probe, has to boot.
-    boot_timeout: int = Field(default=900, ge=30)
+    # Seconds a restored VM, or the probe, has to boot.
+    boot_timeout: int = Field(default=600, ge=30)
+    # Seconds the probe keeps trying the run's key on a restored guest.
+    guest_access_timeout: int = Field(default=300, ge=30)
+    # Login names tried with the run's key, in order.
+    ssh_users: list[str] = ["rocky", "cloud-user", "almalinux", "centos", "ubuntu", "debian", "fedora"]
+    # systemd units that must be active, per component name or "*" for all.
+    guest_units: dict[str, list[str]] = {}
+    # Addresses a restored VM must not reach (host:port, tcp), beside the
+    # source's floating addresses and gateways.
+    isolation_targets: list[str] = ["1.1.1.1:443", "8.8.8.8:53"]
     # Disks restored at a time; defaults to ``parallel_disks``.
     parallel_restores: Optional[int] = Field(default=None, ge=1, le=32)
 

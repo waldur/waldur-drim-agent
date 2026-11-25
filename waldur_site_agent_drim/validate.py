@@ -1,30 +1,34 @@
-"""A validation: a package revision restored in isolation and checked (§8).
+"""A validation: a package revision restored into a new tenant and checked (§8).
 
-The four levels run in order, each timed:
+The run makes a project of its own, restores the infosystem there on
+networks with no router (``isolation: strict``), checks it, and deletes the
+project with everything in it on every exit path (§8.3). Every resource
+carries the operation, so ``cleanup`` finds what a dead run left.
+
+The four levels run in order, each timed, and each made of checks that can
+fail:
 
 1. **package** — ``index.json`` (against the checksum Waldur expects, when it
-   names one), every small artifact's size and SHA-256, and each disk's
-   compressed and raw SHA-256 *while it streams into Glance*: the artifact is
-   read once, and it is checked before anything is restored from it (§8.1).
-   A disk whose bytes do not match never becomes a volume.
-2. **infrastructure** — per disk a volume from its image; per VM a server
-   booted from its root volume with its data volumes in disk order, on the
-   smallest flavor that meets its requirements, level by level in boot order.
-   A VM passes when it is ACTIVE and its console shows the guest booted; a
-   guest that writes nothing to its console is ``inconclusive``.
-3. **connectivity** — the manifest's tcp checks, positive and negative, run by
-   probe VMs. A probe stands in for the check's ``from`` component: it gets
-   that component's security groups (recreated from ``topology``) on that
-   component's networks. A *control* probe that every restored port admits
-   first establishes which targets listen; a negative check is ``passed``
-   only for a listening target, otherwise ``inconclusive`` (§8.2a).
-4. **application** — the policy's http and tcp checks, from the control probe
-   (or the named component); ``script`` checks are ``skipped``: the service
-   has no access inside the guests.
+   names one), every small artifact's size and SHA-256, the manifest against
+   the DRIM schema, and each disk's compressed and raw SHA-256 *while it
+   streams into Glance*: read once, checked before anything is restored from
+   it (§8.1). Volumes are made only once every disk checked out.
+2. **infrastructure** — per VM: ACTIVE and booted (a console marker, or SSH
+   with the run's key), the run's key accepted (cloud-init adds it for the new
+   instance; a guest that does not is ``inconclusive``), configured systemd
+   units active, every disk present at its size (``lsblk``), and the ports
+   the checks name listening.
+3. **connectivity** — each tcp check run *from its source VM* over SSH, so
+   the recreated security groups apply as they would; a negative check passes
+   only when its target is known to listen, otherwise ``inconclusive``
+   (§8.2a). And isolation: no restored VM reaches the source's floating
+   addresses, its gateways or the outside.
+4. **application** — the policy's http, tcp and script checks, from the VM
+   they name (or the probe).
 
-Networks have no router and no gateway (``isolation: strict``); every
-resource is deleted on every exit path (§8.3), and carries the operation so
-``cleanup`` can find what a dead run left.
+The in-guest checks run from one probe VM that holds the run's private key in
+its user-data and reports ``DRIM-CHECK`` lines on its serial console; the
+key dies with the project. Events carry verdicts only.
 """
 
 from __future__ import annotations
@@ -42,6 +46,7 @@ import zlib
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 import yaml
@@ -64,7 +69,6 @@ POLL_SECONDS = 5
 # A guest that has written nothing to its console by then is not going to.
 SILENT_CONSOLE_SECONDS = 180
 DEFAULT_CHECK_TIMEOUT = 120
-NEGATIVE_WINDOW = 20
 POOL_LIMIT = 65536
 
 # What a booted guest writes to its serial console.
@@ -82,7 +86,11 @@ BOOT_FAILED = (
 )
 
 PROBE_SCRIPT = r"""
-import json, socket, threading, time, urllib.error, urllib.request
+import json, subprocess, threading, time
+
+KEY = "/run/drim/key"
+SSH = ["ssh", "-i", KEY, "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+       "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "LogLevel=ERROR"]
 
 def say(kind, **fields):
     line = "DRIM-" + kind + (" " + json.dumps(fields, separators=(",", ":")) if fields else "")
@@ -94,67 +102,71 @@ def say(kind, **fields):
         except OSError:
             continue
 
-def tcp(host, port, timeout=5):
+def run(argv, timeout, stdin=b""):
     try:
-        socket.create_connection((host, port), timeout=timeout).close()
-        return "open", None
-    except ConnectionRefusedError:
-        return "refused", None
-    except socket.timeout:
-        return "timeout", None
-    except OSError:
-        return "unreachable", None
+        done = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout)
+        return done.returncode, done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace")
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
 
-def http(host, port, path, timeout=5):
-    try:
-        with urllib.request.urlopen("http://%s:%d%s" % (host, port, path), timeout=timeout) as r:
-            return "open", r.status
-    except urllib.error.HTTPError as e:
-        return "open", e.code
-    except urllib.error.URLError as e:
-        reason = e.reason
-        if isinstance(reason, ConnectionRefusedError):
-            return "refused", None
-        if isinstance(reason, socket.timeout):
-            return "timeout", None
-        return "unreachable", None
-    except socket.timeout:
-        return "timeout", None
-    except OSError:
-        return "unreachable", None
-
-def run(check):
-    deadline = time.time() + check["timeout"]
-    seen = None
-    while True:
-        if check["kind"] == "http":
-            outcome, status = http(check["host"], check["port"], check.get("path") or "/")
-        else:
-            outcome, status = tcp(check["host"], check["port"])
-        if check["expect"] == "blocked":
-            # Any success in the window counts against a negative check.
-            if outcome == "open":
-                seen = (outcome, status)
-                break
-            seen = seen if seen and seen[0] == "refused" else (outcome, status)
-        else:
-            seen = (outcome, status)
-            if outcome == "open" and (check["kind"] != "http" or status == check.get("expectStatus")):
-                break
-        if time.time() >= deadline:
-            break
-        time.sleep(3)
-    say("RESULT", i=check["i"], outcome=seen[0], status=seen[1])
-
-def main():
-    with open("/run/drim/probe.json") as source:
-        plan = json.load(source)
-    say("PROBE")
-    threads = [threading.Thread(target=run, args=(c,)) for c in plan["checks"]]
+def parallel(work, rows, per_host=4):
+    # sshd drops connections beyond MaxStartups: a few per guest at a time.
+    gates, threads = {}, []
+    for row in rows:
+        gate = gates.setdefault(row.get("host"), threading.Semaphore(per_host))
+        def job(row=row, gate=gate):
+            with gate:
+                work(row)
+        threads.append(threading.Thread(target=job))
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+
+def main():
+    with open("/run/drim/plan.json") as source:
+        plan = json.load(source)
+    say("PROBE")
+    users = {}
+    deadline = time.time() + plan["accessSeconds"]
+
+    def reach(row):
+        reason = "connect"
+        while True:
+            for user in plan["users"]:
+                rc, out, err = run(SSH + [user + "@" + row["host"], "true"], 40)
+                if rc == 0:
+                    users[row["host"]] = user
+                    say("CHECK", i=row["i"], rc=0, out="ok")
+                    return
+                if "denied" in err or "authentication" in err:
+                    reason = "auth"
+            if time.time() >= deadline:
+                say("CHECK", i=row["i"], rc=1, out=reason)
+                return
+            time.sleep(10)
+
+    started = time.time()
+    parallel(reach, plan["access"], per_host=1)
+    say("PHASE", name="access", seconds=round(time.time() - started, 1))
+
+    def task(row):
+        host = row.get("host")
+        script = row["script"].encode()
+        if host is None:
+            rc, out, err = run(["bash", "-s"], row["timeout"], script)
+        elif users.get(host):
+            rc, out, err = run(SSH + [users[host] + "@" + host, "bash -s"], row["timeout"], script)
+        else:
+            say("CHECK", i=row["i"], skipped="no-access")
+            return
+        say("CHECK", i=row["i"], rc=rc, out=out.strip()[-1500:])
+
+    for number, phase in enumerate(plan["phases"]):
+        started = time.time()
+        parallel(task, phase)
+        say("PHASE", name="phase-%d" % number, seconds=round(time.time() - started, 1))
     say("DONE")
 
 main()
@@ -242,9 +254,10 @@ def parse_target(target: str, kind: str) -> tuple[str, Optional[int], str]:
     return name, (80 if kind == "http" else None), path
 
 
-def read_probe(text: str) -> tuple[dict[int, dict[str, Any]], bool]:
-    """A probe's results so far, and whether it finished."""
+def read_probe(text: str) -> tuple[dict[int, dict[str, Any]], dict[str, float], bool]:
+    """The probe's results so far, its phase times, and whether it finished."""
     results: dict[int, dict[str, Any]] = {}
+    phases: dict[str, float] = {}
     done = False
     for line in (text or "").splitlines():
         start = line.find("DRIM-")
@@ -253,14 +266,20 @@ def read_probe(text: str) -> tuple[dict[int, dict[str, Any]], bool]:
         kind, _, payload = line[start + 5 :].partition(" ")
         if kind == "DONE":
             done = True
-        elif kind == "RESULT":
-            try:
-                fields = json.loads(payload)
-            except ValueError:
-                continue
-            if isinstance(fields, dict) and isinstance(fields.get("i"), int):
-                results[fields["i"]] = fields
-    return results, done
+            continue
+        if kind not in ("CHECK", "PHASE"):
+            continue
+        try:
+            fields = json.loads(payload)
+        except ValueError:
+            continue
+        if not isinstance(fields, dict):
+            continue
+        if kind == "CHECK" and isinstance(fields.get("i"), int):
+            results[fields["i"]] = fields
+        elif kind == "PHASE" and isinstance(fields.get("seconds"), (int, float)):
+            phases[str(fields.get("name"))] = float(fields["seconds"])
+    return results, phases, done
 
 
 def boot_state(text: str) -> Optional[str]:
@@ -274,26 +293,128 @@ def boot_state(text: str) -> Optional[str]:
     return None
 
 
-def probe_user_data(checks: list[dict[str, Any]]) -> str:
-    """The cloud-config of a probe VM that runs ``checks``."""
-    plan = json.dumps({"checks": checks}, separators=(",", ":"))
+def probe_user_data(private_key: str, plan: dict[str, Any]) -> str:
+    """The cloud-config of the probe VM: the run's key, the plan, the script."""
+
+    def entry(path: str, mode: str, data: str) -> list[str]:
+        return [
+            f"  - path: {path}",
+            f"    permissions: '{mode}'",
+            "    encoding: b64",
+            f"    content: {base64.b64encode(data.encode()).decode()}",
+        ]
+
     return "\n".join(
         [
             "#cloud-config",
             "write_files:",
-            "  - path: /run/drim/probe.json",
-            "    permissions: '0600'",
-            "    encoding: b64",
-            f"    content: {base64.b64encode(plan.encode()).decode()}",
-            "  - path: /run/drim/probe.py",
-            "    permissions: '0700'",
-            "    encoding: b64",
-            f"    content: {base64.b64encode(PROBE_SCRIPT.encode()).decode()}",
+            *entry("/run/drim/key", "0600", private_key),
+            *entry("/run/drim/plan.json", "0600", json.dumps(plan, separators=(",", ":"))),
+            *entry("/run/drim/probe.py", "0700", PROBE_SCRIPT),
             "runcmd:",
             "  - [python3, /run/drim/probe.py]",
             "",
         ]
     )
+
+
+def ssh_keypair() -> tuple[str, str]:
+    """A throwaway Ed25519 keypair: OpenSSH private key and public line."""
+    from cryptography.hazmat.primitives import serialization  # noqa: PLC0415
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: PLC0415
+        Ed25519PrivateKey,
+    )
+
+    key = Ed25519PrivateKey.generate()
+    private = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.OpenSSH,
+        serialization.NoEncryption(),
+    ).decode()
+    public = key.public_key().public_bytes(
+        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH
+    ).decode()
+    return private, public + " drim-validation"
+
+
+def tcp_script(host: str, port: int, attempts: int) -> str:
+    """Prints open, refused, timeout or unreachable for one tcp connect."""
+    return (
+        "r=unreachable\n"
+        f"for n in $(seq {attempts}); do\n"
+        f"  o=$(timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}' 2>&1); c=$?\n"
+        '  if [ $c -eq 0 ]; then echo open; exit 0; fi\n'
+        '  case "$o" in *refused*) r=refused;; *) [ $c -eq 124 ] && [ $r != refused ] && r=timeout;; esac\n'
+        "  sleep 2\n"
+        "done\n"
+        "echo $r\n"
+    )
+
+
+def http_script(host: str, port: int, path: str, status: int, attempts: int) -> str:
+    """Prints the HTTP status (000 for none) and curl's exit code."""
+    return (
+        f"for n in $(seq {attempts}); do\n"
+        f"  s=$(curl -s -o /dev/null -m 10 -w '%{{http_code}}' 'http://{host}:{port}{path}'); c=$?\n"
+        f'  [ "$s" = "{status}" ] && break\n'
+        "  sleep 3\n"
+        "done\n"
+        'echo "$s $c"\n'
+    )
+
+
+def isolation_script(addresses: list[str], endpoints: list[str]) -> str:
+    """Prints ``leaks=N``: how many of these answered at all."""
+    pings = " ".join(addresses)
+    tcps = " ".join(endpoints)
+    return (
+        "leaks=0\n"
+        f"for a in {pings}; do ping -c1 -W2 \"$a\" >/dev/null 2>&1 && leaks=$((leaks+1)); done\n"
+        f"for e in {tcps}; do\n"
+        '  o=$(timeout 5 bash -c "exec 3<>/dev/tcp/${e%:*}/${e##*:}" 2>&1); c=$?\n'
+        '  if [ $c -eq 0 ]; then leaks=$((leaks+1)); else case "$o" in *refused*) leaks=$((leaks+1));; esac; fi\n'
+        "done\n"
+        "echo leaks=$leaks\n"
+    )
+
+
+def listening_ports(text: str) -> set[int]:
+    """Ports in ``ss -ltnH`` or ``netstat -ltn`` output."""
+    ports = set()
+    for line in text.splitlines():
+        tokens = line.split()
+        if len(tokens) > 3 and ":" in tokens[3]:  # noqa: PLR2004 — the local address column
+            port = tokens[3].rsplit(":", 1)[1]
+            if port.isdigit():
+                ports.add(int(port))
+    return ports
+
+
+def disk_sizes(text: str) -> list[int]:
+    """Disk sizes from ``lsblk -b -dn -o SIZE,TYPE``."""
+    sizes = []
+    for line in text.splitlines():
+        tokens = line.split()
+        if len(tokens) == 2 and tokens[1] == "disk" and tokens[0].isdigit():  # noqa: PLR2004
+            sizes.append(int(tokens[0]))
+    return sorted(sizes)
+
+
+def _address(value: Any) -> Optional[str]:
+    try:
+        return str(ipaddress.ip_address(str(value)))
+    except ValueError:
+        return None
+
+
+def _endpoint(value: str) -> Optional[str]:
+    host, _, port = str(value).rpartition(":")
+    if _address(host) and port.isdigit():
+        return f"{host}:{port}"
+    return None
+
+
+SAFE_PATH = re.compile(r"^/[A-Za-z0-9._~/?=&%-]*$")
 
 
 def allocation_pools(cidr: str, reserved: set[str]) -> Optional[list[dict[str, str]]]:
@@ -356,6 +477,7 @@ class Validation:
         settings: Any,
         parallel_restores: int = 4,
         sleep: Callable[[float], None] = time.sleep,
+        schema_path: Optional[str] = None,
     ) -> None:
         """Prepare a run of ``command`` in ``box`` (a ``Sandbox``)."""
         self.command = command
@@ -367,6 +489,7 @@ class Validation:
         self.settings = settings
         self.parallel_restores = max(1, parallel_restores)
         self.sleep = sleep
+        self.schema_path = schema_path
         self.prefix = sandbox.prefix(self.operation)
         self.created: dict[str, list[str]] = {kind: [] for kind in sandbox.KINDS}
         self.checks: list[Check] = []
@@ -377,6 +500,12 @@ class Validation:
         self._percent = 0
         self._stop = threading.Event()
         self.clone_started: Optional[float] = None
+        self.volume_gib: dict[tuple[str, int], int] = {}
+        self.flavors: dict[str, tuple[str, int, int]] = {}
+        self.probe_flavor: tuple[str, int, int] = ("", 0, 0)
+        self.private_key = ""
+        self.keypair = ""
+        self._probe_boot = 0.0
 
     # --- plumbing ------------------------------------------------------
 
@@ -528,20 +657,25 @@ class Validation:
         manifest: Any,
         small: dict[str, Any],
     ) -> Check:
-        schema_path = "representation-info/drim-schema-v1beta1.json"
-        try:
-            import jsonschema  # noqa: PLC0415 — optional
-        except ImportError:
-            return Check("package", "manifest-schema", SKIPPED, reason="no-validator")
-        if schema_path not in small:
-            return Check("package", "manifest-schema", SKIPPED, reason="no-schema-in-package")
-        schema = json.loads(reader.read(revision, schema_path))
+        """The manifest against the schema the package ships, else the configured one."""
+        import jsonschema  # noqa: PLC0415
+
+        shipped = "representation-info/drim-schema-v1beta1.json"
+        if shipped in small:
+            schema = json.loads(reader.read(revision, shipped))
+            origin = "package"
+        elif self.schema_path:
+            schema = json.loads(Path(self.schema_path).read_text())
+            origin = "configured"
+        else:
+            return Check("package", "manifest-schema", SKIPPED, reason="no-schema")
         errors = list(jsonschema.Draft202012Validator(schema).iter_errors(manifest))
         return Check(
             "package",
             "manifest-schema",
             FAILED if errors else PASSED,
             errors=len(errors),
+            schema=origin,
         )
 
     @staticmethod
@@ -599,6 +733,7 @@ class Validation:
             for component in vms
             for number in range(len(component.get("disks") or []))
         ]
+        self._open(index, vms)
         volumes: dict[tuple[str, int], str] = {}
         try:
             self._restore_disks(reader, revision, index, jobs, volumes)
@@ -613,10 +748,9 @@ class Validation:
 
         t1 = time.monotonic()
         network = self._network(manifest, vms)
-        self._boot(manifest, vms, volumes, network)
+        boot = self._boot(manifest, vms, volumes, network)
         self.durations["infrastructure"] = time.monotonic() - t1
-
-        self._probe_levels(manifest, vms, network)
+        self._guest_levels(manifest, vms, network, boot)
 
     def _restore_disks(
         self,
@@ -755,8 +889,9 @@ class Validation:
         path = f"snapshots/vm/{component['name']}/disk-{number}"
         entry = index["artifacts"][path]
         raw_total = int(entry.get("uncompressedSizeBytes") or entry.get("sizeBytes") or 0)
-        disk = component["disks"][number]
-        size_gib = max(int(disk.get("sizeGiB") or 0), math.ceil(raw_total / GIB), 1)
+        size_gib = self._disk_gib(index, component, number)
+        with self._lock:
+            self.volume_gib[(component["name"], number)] = size_gib
         volume_id = self._made(
             "volumes",
             self.box.create_volume(
@@ -915,12 +1050,51 @@ class Validation:
             counts[fidelity] += 1
         return counts
 
+    # --- the tenant ----------------------------------------------------
+
+    def _disk_gib(self, index: dict[str, Any], component: dict[str, Any], number: int) -> int:
+        entry = index["artifacts"][f"snapshots/vm/{component['name']}/disk-{number}"]
+        raw = int(entry.get("uncompressedSizeBytes") or entry.get("sizeBytes") or 0)
+        disk = component["disks"][number]
+        return max(int(disk.get("sizeGiB") or 0), math.ceil(raw / GIB), 1)
+
+    def _open(self, index: dict[str, Any], vms: list[dict[str, Any]]) -> None:
+        """The run's tenant, quotas for exactly this run, and its keypair."""
+        self.check_abort()
+        project = self.box.open()
+        if project:
+            self._made("projects", project)
+        self.flavors = {c["name"]: self._flavor(c) for c in vms}
+        self.probe_flavor = self.box.flavor(self.settings.probe_flavor)
+        if project:
+            disks = [(c, n) for c in vms for n in range(len(c.get("disks") or []))]
+            topologies = [c.get("topology") or {} for c in vms]
+            interfaces = sum(len(t.get("interfaces") or []) or 1 for t in topologies)
+            networks = {i.get("network") for t in topologies for i in t.get("interfaces") or []} or {"default"}
+            groups = {g["name"]: g for t in topologies for g in t.get("securityGroups") or []}
+            rules = sum(len(g.get("rules") or []) for g in groups.values())
+            spare = 2
+            self.box.set_quotas(
+                instances=len(vms) + 1 + spare,
+                cores=sum(f[1] for f in self.flavors.values()) + self.probe_flavor[1] + spare,
+                ram=sum(f[2] for f in self.flavors.values()) + self.probe_flavor[2] + 1024,
+                volumes=len(disks) + spare,
+                gigabytes=sum(self._disk_gib(index, c, n) for c, n in disks) + 10,
+                networks=len(networks) + spare,
+                ports=interfaces + len(networks) * 3 + 10,
+                groups=len(groups) + 5,
+                rules=rules + 20,
+            )
+        private, public = ssh_keypair()
+        self.private_key = private
+        self.keypair = self._made("keypairs", self.box.create_keypair(self._name("key"), public))
+
     # --- level 2: infrastructure ---------------------------------------
 
-    def _flavor(self, component: dict[str, Any]) -> str:
+    def _flavor(self, component: dict[str, Any]) -> tuple[str, int, int]:
         override = (self.settings.flavor_overrides or {}).get(component["name"])
         if override:
-            return self.box.flavor_id(override)
+            return self.box.flavor(override)
         requirements = component.get("requirements") or {}
         cpu = int(requirements.get("cpu") or 1)
         ram_mib = int(math.ceil(float(requirements.get("memoryGiB") or 0.5) * 1024))
@@ -932,15 +1106,13 @@ class Validation:
         vms: list[dict[str, Any]],
         volumes: dict[tuple[str, int], str],
         network: dict[str, Any],
-    ) -> set[str]:
-        """Boot the VMs level by level; returns the names that booted."""
-        declared = self._declared(manifest, "infrastructure")
-        for check in declared:
-            if check.get("type") != "vm-running":
-                # guest-agent and the like need access inside the guest.
-                self._add(Check("infrastructure", check_name(check), SKIPPED, reason="no-guest-access"))
+    ) -> dict[str, tuple[Optional[str], Optional[str]]]:
+        """Boot the VMs level by level; per VM what its console says."""
+        for check in self._declared(manifest, "infrastructure"):
+            if check.get("type") not in ("vm-running", "guest-agent"):
+                self._add(Check("infrastructure", check_name(check), SKIPPED, reason="unsupported"))
         order = sorted({int((c.get("restore") or {}).get("bootOrder") or 0) for c in vms})
-        booted: set[str] = set()
+        boot: dict[str, tuple[Optional[str], Optional[str]]] = {}
         total = len(vms) or 1
         for level in order:
             self.check_abort()
@@ -951,44 +1123,23 @@ class Validation:
                 disks = [volumes[(name, n)] for n in range(len(component.get("disks") or []))]
                 server_id = self.box.create_server(
                     self._name(name),
-                    self._flavor(component),
+                    self.flavors[name][0],
                     network["ports"][name],
                     volumes=disks,
+                    key_name=self.keypair,
                 )
                 servers[name] = self._made("servers", server_id)
-            results = self._wait_booted(servers)
-            for component in batch:
-                name = component["name"]
-                verdict, reason = results[name]
-                if verdict == PASSED:
-                    booted.add(name)
-                mode = None
-                if any(n.get("addresses") for n in component.get("networks") or []):
-                    mode = "preserve" if network["preserved"].get(name) else "dhcp"
-                self._add(
-                    Check(
-                        "infrastructure",
-                        f"vm-running {name}",
-                        verdict,
-                        mode,
-                        **({"reason": reason} if reason else {}),
-                    )
-                )
-                self._progress(
-                    "restore",
-                    60 + int(15 * len([c for c in self.checks if c.level == "infrastructure"]) / total),
-                    component=name,
-                    itemsDone=len([c for c in self.checks if c.level == "infrastructure"]),
-                    itemsTotal=total,
-                )
-        return booted
+            boot.update(self._wait_booted(servers))
+            self._progress("restore", 60 + int(10 * len(boot) / total), itemsDone=len(boot), itemsTotal=total)
+        return boot
 
-    def _wait_booted(self, servers: dict[str, str]) -> dict[str, tuple[str, Optional[str]]]:
-        """Each server to ACTIVE and a booted console, or why not."""
+    def _wait_booted(self, servers: dict[str, str]) -> dict[str, tuple[Optional[str], Optional[str]]]:
+        """Each server to ACTIVE and what its console says: booted (PASSED),
+        broken (FAILED), or nothing conclusive (None, why)."""
         timeout = self.settings.boot_timeout
         started = time.monotonic()
         active_at: dict[str, float] = {}
-        results: dict[str, tuple[str, Optional[str]]] = {}
+        results: dict[str, tuple[Optional[str], Optional[str]]] = {}
         while len(results) < len(servers):
             self.check_abort()
             now = time.monotonic()
@@ -1012,234 +1163,317 @@ class Validation:
                 elif state == "failed":
                     results[name] = (FAILED, "boot-failed")
                 elif not text.strip() and now - active_at[name] > min(timeout, SILENT_CONSOLE_SECONDS):
-                    results[name] = (INCONCLUSIVE, "no-console-output")
+                    results[name] = (None, "no-console-output")
                 elif now - started > timeout:
-                    results[name] = (FAILED, "boot-timeout")
+                    results[name] = (None, "no-boot-marker")
             if len(results) < len(servers):
                 self.sleep(POLL_SECONDS)
         return results
 
-    # --- levels 3 and 4: probes ----------------------------------------
+    # --- in the guests: levels 2-4 through the probe --------------------
 
-    def _probe_levels(  # noqa: C901, PLR0912, PLR0915
+    def _guest_levels(  # noqa: C901, PLR0912, PLR0915
         self,
         manifest: dict[str, Any],
         vms: list[dict[str, Any]],
         network: dict[str, Any],
+        boot: dict[str, tuple[Optional[str], Optional[str]]],
     ) -> None:
-        names = {c["name"] for c in vms}
-        addresses = network["addresses"]
-        interfaces = network["interfaces"]
-        # Per probe ("dr-service" or a component name) the checks it runs.
-        plans: dict[str, list[dict[str, Any]]] = {}
-        # Per manifest check: (level, check, probe, plan index) or a verdict now.
-        pending: list[tuple[str, dict[str, Any], str, int]] = []
-        listeners: dict[tuple[str, int], tuple[str, int]] = {}
+        """Plan every in-guest check, run them from the probe, judge them."""
+        settings = self.settings
+        names = [c["name"] for c in vms]
+        addresses: dict[str, dict[str, str]] = network["addresses"]
+        hosts = {n: next(iter(addresses[n].values())) for n in names}
+        meta: dict[int, dict[str, Any]] = {}
+        access: list[dict[str, Any]] = []
+        phases: list[list[dict[str, Any]]] = [[], []]
 
-        # The levels each probe serves, for timing the levels.
-        served: dict[str, set[str]] = {}
+        def add(phase: Optional[int], host: Optional[str], script: str, timeout: int, **info: Any) -> None:
+            i = len(meta)
+            meta[i] = info
+            row = {"i": i, "host": host, "script": script, "timeout": timeout, "kind": info["kind"]}
+            for key in ("port", "expect"):
+                if key in info:
+                    row[key] = info[key]
+            (access if phase is None else phases[phase]).append(row)
 
-        def plan(probe: str, row: dict[str, Any], level: str) -> int:
-            served.setdefault(probe, set()).add(level)
-            rows = plans.setdefault(probe, [])
-            row["i"] = len(rows)
-            rows.append(row)
-            return row["i"]
-
+        flows: list[tuple[str, dict[str, Any]]] = []
+        # Ports the checks name, per target; those a positive check names
+        # must listen, the others are only evidence for negatives (§8.2a).
+        served: dict[str, set[int]] = {n: set() for n in names}
+        required: dict[str, set[int]] = {n: set() for n in names}
         for level in ("connectivity", "application"):
             for check in self._declared(manifest, level):
-                kind = check.get("type")
-                name = check_name(check)
-                if kind not in ("tcp", "http"):
-                    self._add(Check(level, name, SKIPPED, reason="no-guest-access"))
-                    continue
-                target, port, path = parse_target(str(check.get("target") or ""), kind)
-                if target not in names or port is None:
+                flows.append((level, check))
+                if check.get("type") in ("tcp", "http"):
+                    target, port, _ = parse_target(str(check.get("target") or ""), check["type"])
+                    if target in served and port:
+                        served[target].add(port)
+                        if check.get("expect", "reachable") != "blocked":
+                            required[target].add(port)
+
+        # Access with the run's key, then what each guest says about itself.
+        for name in names:
+            add(None, hosts[name], "true", 40, kind="access", component=name)
+        for name in names:
+            units = list((settings.guest_units or {}).get("*", []))
+            units += [u for u in (settings.guest_units or {}).get(name, []) if u not in units]
+            for unit in units:
+                add(0, hosts[name], f"systemctl is-active {_unit(unit)}", 30, kind="unit", component=name, unit=unit)
+            expected = sorted(self.volume_gib[(name, n)] * GIB for n in range(len(self._component(vms, name).get("disks") or [])))
+            add(0, hosts[name], "lsblk -b -dn -o SIZE,TYPE", 30, kind="disks", component=name, expected=expected)
+            if served[name]:
+                add(
+                    0,
+                    hosts[name],
+                    "ss -ltnH 2>/dev/null || netstat -ltn 2>/dev/null",
+                    30,
+                    kind="listening",
+                    component=name,
+                    ports=sorted(served[name]),
+                    required=sorted(required[name]),
+                )
+
+        # Flows: from the source VM itself, so its real group membership applies.
+        for level, check in flows:
+            kind = check.get("type")
+            name = check_name(check)
+            if kind == "script":
+                run_on = check.get("runOn")
+                if run_on not in hosts or not check.get("script"):
                     self._add(Check(level, name, SKIPPED, reason="target-not-restored"))
                     continue
-                source = check.get("from") or CONTROL
-                if source not in names:
-                    source = CONTROL
-                if source == CONTROL:
-                    shared = list(addresses[target])
-                else:
-                    mine = {row["network"] for row in interfaces[source]}
-                    shared = [n for n in addresses[target] if n in mine]
-                if not shared:
-                    # Only a router joined them at the source; there is none here.
-                    self._add(Check(level, name, SKIPPED, reason="no-shared-network"))
-                    continue
-                host = addresses[target][shared[0]]
-                expect = check.get("expect") or "reachable"
                 timeout = int(check.get("timeoutSeconds") or DEFAULT_CHECK_TIMEOUT)
-                row = {
-                    "kind": kind,
-                    "host": host,
-                    "port": port,
-                    "expect": expect,
-                    "timeout": min(timeout, NEGATIVE_WINDOW) if expect == "blocked" else timeout,
-                }
-                if kind == "http":
-                    row["path"] = path
-                    row["expectStatus"] = int(check.get("expectStatus") or 200)
-                pending.append((level, check, source, plan(source, row, level)))
-                if expect == "blocked" and (target, port) not in listeners:
-                    listeners[(target, port)] = (
-                        CONTROL,
-                        plan(
-                            CONTROL,
-                            {
-                                "kind": "tcp",
-                                "host": host,
-                                "port": port,
-                                "expect": "reachable",
-                                "timeout": DEFAULT_CHECK_TIMEOUT,
-                            },
-                            "connectivity",
-                        ),
-                    )
-        if not plans:
-            return
-
-        # The control probe first when a negative check needs its answer, so
-        # the listener is known to be up before a flow to it is called denied.
-        sources = sorted(p for p in plans if p != CONTROL)
-        phases = [[CONTROL], sources] if listeners and CONTROL in plans else [sorted(plans)]
-        outcomes: dict[str, dict[int, dict[str, Any]]] = {}
-        for phase in phases:
-            phase = [p for p in phase if p in plans]
-            if not phase:
+                add(1, hosts[run_on], str(check["script"]), timeout, kind="script", level=level, name=name, component=run_on)
                 continue
-            t0 = time.monotonic()
-            outcomes.update(self._run_probes(phase, plans, network))
-            # Probes serve both levels at once: each level is charged the
-            # phases it took part in.
-            for level in set().union(*(served[p] for p in phase)):
-                self.durations[level] = self.durations.get(level, 0.0) + time.monotonic() - t0
+            if kind not in ("tcp", "http"):
+                self._add(Check(level, name, SKIPPED, reason="unsupported"))
+                continue
+            target, port, path = parse_target(str(check.get("target") or ""), kind)
+            if target not in hosts or port is None:
+                self._add(Check(level, name, SKIPPED, reason="target-not-restored"))
+                continue
+            if kind == "http" and not SAFE_PATH.match(path):
+                self._add(Check(level, name, SKIPPED, reason="unsupported-path"))
+                continue
+            source = check.get("from") or CONTROL
+            if source in hosts:
+                mine = {row["network"] for row in network["interfaces"][source]}
+                shared = [n for n in addresses[target] if n in mine]
+                runner: Optional[str] = hosts[source]
+            else:
+                source, shared, runner = CONTROL, list(addresses[target]), None
+            if not shared:
+                # Only a router joined them at the source; there is none here.
+                self._add(Check(level, name, SKIPPED, reason="no-shared-network"))
+                continue
+            ip = addresses[target][shared[0]]
+            expect = check.get("expect") or "reachable"
+            info = {"level": level, "name": name, "component": source, "target": target, "port": port, "expect": expect}
+            if kind == "http":
+                status = int(check.get("expectStatus") or 200)
+                add(1, runner, http_script(ip, port, path, status, 5), 90, kind="http", status=status, **info)
+            else:
+                add(1, runner, tcp_script(ip, port, 10 if expect == "reachable" else 3), 90, kind="tcp", **info)
 
-        def outcome(probe: str, index: int) -> Optional[dict[str, Any]]:
-            return (outcomes.get(probe) or {}).get(index)
+        # Isolation: nothing outside the run's networks answers.
+        outside = [str(t) for t in (settings.isolation_targets or []) if _endpoint(str(t))]
+        sources: list[str] = []
+        for component in vms:
+            topology = component.get("topology") or {}
+            for row in topology.get("interfaces") or []:
+                sources += [a for a in (row.get("floatingIps") or []) if _address(a)]
+                if settings.addressing != "source":
+                    sources += [a["ip"] for a in row.get("addresses") or [] if _address(a.get("ip"))]
+            sources += [n["gateway"] for n in topology.get("networks") or [] if _address(n.get("gateway"))]
+        sources = sorted(set(sources) - {ip for per in addresses.values() for ip in per.values()})
+        for name in names:
+            add(1, hosts[name], isolation_script(sources, outside), 120, kind="isolation", component=name,
+                level="connectivity", name=f"isolation {name}")
 
-        def opened(result: Optional[dict[str, Any]]) -> bool:
-            return bool(result) and result.get("outcome") == "open"  # type: ignore[union-attr]
-
-        established: set[tuple[str, int]] = {
-            key for key, (probe, index) in listeners.items() if opened(outcome(probe, index))
+        plan = {
+            "users": list(settings.ssh_users),
+            "accessSeconds": settings.guest_access_timeout,
+            "access": access,
+            "phases": phases,
         }
-        for level, check, probe, index in pending:
-            target, port, _ = parse_target(str(check.get("target") or ""), check["type"])
-            row = plans[probe][index]
-            result = outcome(probe, index)
-            if row["expect"] == "reachable" and opened(result):
-                if check["type"] != "http" or result.get("status") == row.get("expectStatus"):  # type: ignore[union-attr]
-                    established.add((target, port))  # type: ignore[arg-type]
-        for level, check, probe, index in pending:
-            target, port, _ = parse_target(str(check.get("target") or ""), check["type"])
-            row = plans[probe][index]
-            result = outcome(probe, index)
-            name = check_name(check)
-            if result is None:
-                self._add(Check(level, name, INCONCLUSIVE, reason="probe-silent"))
-            elif row["expect"] == "blocked":
-                if opened(result):
+        results, times, finished = self._run_probe(plan, network)
+
+        # --- judging ---
+        def result(i: int) -> Optional[dict[str, Any]]:
+            return results.get(i)
+
+        reached: dict[str, bool] = {}
+        reasons: dict[str, str] = {}
+        for i, info in meta.items():
+            if info["kind"] == "access":
+                found = result(i)
+                reached[info["component"]] = bool(found) and found.get("rc") == 0  # type: ignore[union-attr]
+                reasons[info["component"]] = (
+                    "probe-silent" if not found
+                    else "guest-rejected-key" if found.get("out") == "auth"
+                    else "no-ssh"
+                )
+        for name in names:
+            hint, why = boot.get(name, (None, "not-booted"))
+            if hint == FAILED:
+                verdict, reason = FAILED, why
+            elif hint == PASSED or reached.get(name):
+                verdict, reason = PASSED, None
+            elif why == "no-console-output":
+                verdict, reason = INCONCLUSIVE, why
+            else:
+                verdict, reason = FAILED, why
+            mode = None
+            component = self._component(vms, name)
+            if any(n.get("addresses") for n in component.get("networks") or []):
+                mode = "preserve" if network["preserved"].get(name) else "dhcp"
+            self._add(Check("infrastructure", f"vm-running {name}", verdict, mode, **({"reason": reason} if reason else {})))
+            self._add(
+                Check(
+                    "infrastructure",
+                    f"guest-access {name}",
+                    PASSED if reached.get(name) else INCONCLUSIVE,
+                    **({} if reached.get(name) else {"reason": reasons.get(name, "probe-silent")}),
+                )
+            )
+
+        established: set[tuple[str, int]] = set()
+        judged: list[tuple[dict[str, Any], Optional[dict[str, Any]]]] = [(meta[i], result(i)) for i in sorted(meta)]
+        for info, found in judged:
+            if info["kind"] == "listening" and found and "rc" in found:
+                open_ports = listening_ports(str(found.get("out") or ""))
+                for port in info["ports"]:
+                    if port in open_ports:
+                        established.add((info["component"], port))
+            if info["kind"] in ("tcp", "http") and info["expect"] == "reachable" and found and "rc" in found:
+                if self._flow_verdict(info, found) == PASSED:
+                    established.add((info["target"], info["port"]))
+
+        for info, found in judged:
+            kind = info["kind"]
+            if kind == "access":
+                continue
+            level = info.get("level", "infrastructure")
+            if found is None:
+                names_ = self._names_for(info)
+                for check_name_ in names_:
+                    self._add(Check(level, check_name_, INCONCLUSIVE, reason="probe-silent"))
+                continue
+            if "skipped" in found:
+                for check_name_ in self._names_for(info):
+                    self._add(Check(level, check_name_, INCONCLUSIVE, reason="no-guest-access"))
+                continue
+            out = str(found.get("out") or "")
+            if kind == "unit":
+                good = found.get("rc") == 0 and out.strip() == "active"
+                self._add(Check(level, f"unit {info['component']} {info['unit']}", PASSED if good else FAILED))
+            elif kind == "disks":
+                good = disk_sizes(out) == info["expected"]
+                self._add(Check(level, f"disks {info['component']}", PASSED if good else FAILED, disks=len(info["expected"])))
+            elif kind == "listening":
+                open_ports = listening_ports(out)
+                for port in info["required"]:
+                    self._add(
+                        Check(level, f"listening {info['component']}:{port}", PASSED if port in open_ports else FAILED)
+                    )
+            elif kind == "isolation":
+                good = out.strip().endswith("leaks=0")
+                self._add(Check(level, info["name"], PASSED if good else FAILED))
+            elif kind == "script":
+                self._add(Check(level, info["name"], PASSED if found.get("rc") == 0 else FAILED, exitCode=found.get("rc")))
+            elif info["expect"] == "blocked":
+                outcome = out.split()[-1] if out.split() else "none"
+                if outcome == "open":
                     verdict, why = FAILED, "connected"
-                elif (target, port) in established:
+                elif (info["target"], info["port"]) in established:
                     verdict, why = PASSED, "listener-established"
                 else:
                     # Closed and denied look alike from outside (§8.2a).
                     verdict, why = INCONCLUSIVE, "listener-not-established"
-                self._add(Check(level, name, verdict, outcome=result.get("outcome"), reason=why))
-            elif check["type"] == "http":
-                good = opened(result) and result.get("status") == row["expectStatus"]
-                self._add(
-                    Check(level, name, PASSED if good else FAILED, outcome=result.get("outcome"), status=result.get("status"))
-                )
+                self._add(Check(level, info["name"], verdict, outcome=outcome, reason=why))
             else:
-                self._add(Check(level, name, PASSED if opened(result) else FAILED, outcome=result.get("outcome")))
+                self._add(Check(level, info["name"], self._flow_verdict(info, found), outcome=out.split()[-1] if out.split() else "none"))
 
-    def _run_probes(
-        self, probes: list[str], plans: dict[str, list[dict[str, Any]]], network: dict[str, Any]
-    ) -> dict[str, dict[int, dict[str, Any]]]:
-        """Boot one probe VM per entry, wait for its results, delete it."""
+        # Level times: the probe's boot and access go to infrastructure, its
+        # local checks too; the flows to the levels that had any.
+        self.durations["infrastructure"] = (
+            self.durations.get("infrastructure", 0.0)
+            + self._probe_boot
+            + times.get("access", 0.0)
+            + times.get("phase-0", 0.0)
+        )
+        for level in ("connectivity", "application"):
+            if any(info.get("level") == level for info in meta.values()):
+                self.durations[level] = times.get("phase-1", 0.0)
+        if not finished:
+            logger.warning("The probe did not finish; its missing checks are inconclusive")
+
+    @staticmethod
+    def _component(vms: list[dict[str, Any]], name: str) -> dict[str, Any]:
+        return next(c for c in vms if c["name"] == name)
+
+    @staticmethod
+    def _names_for(info: dict[str, Any]) -> list[str]:
+        kind = info["kind"]
+        if kind == "unit":
+            return [f"unit {info['component']} {info['unit']}"]
+        if kind == "disks":
+            return [f"disks {info['component']}"]
+        if kind == "listening":
+            return [f"listening {info['component']}:{port}" for port in info["required"]]
+        return [info["name"]]
+
+    @staticmethod
+    def _flow_verdict(info: dict[str, Any], found: dict[str, Any]) -> str:
+        words = str(found.get("out") or "").split()
+        if info["kind"] == "http":
+            status = words[0] if words else ""
+            return PASSED if status == str(info["status"]) else FAILED
+        return PASSED if words and words[-1] == "open" else FAILED
+
+    def _run_probe(
+        self, plan: dict[str, Any], network: dict[str, Any]
+    ) -> tuple[dict[int, dict[str, Any]], dict[str, float], bool]:
+        """Boot the probe, wait for its results; teardown deletes it."""
         settings = self.settings
-        flavor = self.box.flavor_id(settings.probe_flavor)
-        image = self.box.image_id(settings.probe_image)
-        servers: dict[str, str] = {}
-        probe_ports: dict[str, list[str]] = {}
-        for probe in probes:
-            self.check_abort()
-            ports = []
-            if probe == CONTROL:
-                rows = [
-                    {"network": name, "securityGroups": [], "portSecurity": True}
-                    for name in sorted(network["networks"])
-                ]
-            else:
-                rows = network["interfaces"][probe]
-            for number, row in enumerate(rows):
-                network_id, subnet_id = network["networks"][row["network"]]
-                groups = (
-                    [network["control"]]
-                    if probe == CONTROL
-                    else [network["groups"][g] for g in row.get("securityGroups") or [] if g in network["groups"]]
-                )
-                port_id, _ = self.box.create_port(
-                    self._name("probe", probe, str(number)),
-                    network_id,
-                    subnet_id,
-                    None,
-                    groups,
-                    port_security=row.get("portSecurity", True),
-                )
-                ports.append(self._made("ports", port_id))
-            probe_ports[probe] = ports
-            servers[probe] = self._made(
-                "servers",
-                self.box.create_server(
-                    self._name("probe", probe),
-                    flavor,
-                    ports,
-                    image_id=image,
-                    user_data=probe_user_data(plans[probe]),
-                ),
+        t0 = time.monotonic()
+        self._probe_boot = 0.0
+        ports = []
+        for number, name in enumerate(sorted(network["networks"])):
+            network_id, subnet_id = network["networks"][name]
+            port_id, _ = self.box.create_port(
+                self._name("probe", str(number)), network_id, subnet_id, None, [network["control"]]
             )
-        longest = max(max((r["timeout"] for r in plans[p]), default=0) for p in probes)
-        deadline = time.monotonic() + settings.boot_timeout + longest + 60
-        results: dict[str, dict[int, dict[str, Any]]] = {}
-        finished: set[str] = set()
-        while len(finished) < len(servers):
+            ports.append(self._made("ports", port_id))
+        server_id = self._made(
+            "servers",
+            self.box.create_server(
+                self._name("probe"),
+                self.probe_flavor[0],
+                ports,
+                image_id=self.box.image_id(settings.probe_image),
+                user_data=probe_user_data(self.private_key, plan),
+            ),
+        )
+        rows = len(plan["access"]) + sum(len(p) for p in plan["phases"])
+        deadline = t0 + settings.boot_timeout + settings.guest_access_timeout + 2 * 120 + 120
+        results: dict[int, dict[str, Any]] = {}
+        times: dict[str, float] = {}
+        done = False
+        while True:
             self.check_abort()
-            for probe, server_id in servers.items():
-                if probe in finished:
-                    continue
-                if self.box.server_status(server_id) == "ERROR":
-                    finished.add(probe)
-                    continue
-                found, done = read_probe(self.box.console(server_id))
-                results[probe] = found
-                if done:
-                    finished.add(probe)
-            self._progress(
-                "verify",
-                76 + int(18 * len(finished) / (len(servers) or 1)),
-                itemsDone=len(finished),
-                itemsTotal=len(servers),
-            )
-            if len(finished) < len(servers):
-                if time.monotonic() > deadline:
-                    break
-                self.sleep(POLL_SECONDS)
-        # Probes go as soon as they have answered; teardown catches the rest.
-        for probe, server_id in servers.items():
-            try:
-                self.box.delete("servers", server_id)
-                self.created["servers"].remove(server_id)
-                for port_id in probe_ports[probe]:
-                    self.box.delete("ports", port_id)
-                    self.created["ports"].remove(port_id)
-            except Exception:
-                logger.exception("Could not delete probe %s", probe)
-        return results
+            if self.box.server_status(server_id) == "ERROR":
+                break
+            text = self.box.console(server_id)
+            if not self._probe_boot and "DRIM-PROBE" in text:
+                self._probe_boot = time.monotonic() - t0
+            results, times, done = read_probe(text)
+            self._progress("verify", 72 + int(24 * len(results) / (rows or 1)), itemsDone=len(results), itemsTotal=rows)
+            if done or time.monotonic() > deadline:
+                break
+            self.sleep(POLL_SECONDS)
+        return results, times, done
 
     # --- the report ----------------------------------------------------
 
@@ -1318,6 +1552,14 @@ class Validation:
                 "publicKeyFingerprint": self.signer.fingerprint(),
             },
         }
+
+
+def _unit(name: str) -> str:
+    """A unit name, safe to put on a command line."""
+    if not re.match(r"^[A-Za-z0-9@._:-]+$", name):
+        msg = f"not a unit name: {name!r}"
+        raise Precondition(msg)
+    return name
 
 
 def _level_checks(manifest: Optional[dict[str, Any]], level: str) -> list[dict[str, Any]]:

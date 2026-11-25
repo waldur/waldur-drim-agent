@@ -9,6 +9,8 @@ requires-python = ">=3.9.2, <4"
 # from the core agent, so it installs where the core's Python floor does not.
 dependencies = [
     "httpx>=0.25.0",
+    # The manifest-schema check of a validation.
+    "jsonschema>=4.0",
     "boto3>=1.40.71",
     # Ed25519 signatures on validation reports.
     "cryptography>=3.4",

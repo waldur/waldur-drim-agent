@@ -1,4 +1,10 @@
-"""The validation project: where a package is restored to be checked (§8.3).
+"""The validation tenant: where a package is restored to be checked (§8.3).
+
+Each run gets a project of its own, ``drim-val-<first 8 of the operation>``,
+made for it and deleted with everything in it at the end: a restore into a
+tenant that never held the infosystem is what proves the package restores
+anywhere. ``validation.project_id`` names an existing project instead. The
+run's SSH keypair is per run too, and deleted with it.
 
 Everything made here carries the operation it was made for, as a name
 prefix (``drimv-<first 8 of the operation>-``) and a marker: the description
@@ -24,7 +30,8 @@ IMAGE_TIMEOUT = 3 * 60 * 60
 VOLUME_TIMEOUT = 60 * 60
 DELETE_TIMEOUT = 10 * 60
 BUSY_VOLUME = ("in-use", "attaching", "detaching", "reserved", "creating", "downloading")
-KINDS = ("servers", "ports", "volumes", "images", "groups", "networks")
+# In the order teardown deletes them.
+KINDS = ("servers", "ports", "volumes", "images", "groups", "networks", "keypairs", "projects")
 
 
 def marker(operation: str) -> str:
@@ -42,31 +49,108 @@ def prefix(operation: str) -> str:
     return f"drimv-{operation[:8]}-"
 
 
+def project_name(operation: str) -> str:
+    """The name of a run's own project."""
+    return f"drim-val-{operation[:8]}"
+
+
 class Sandbox:
     """OpenStack calls in the validation project."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         operation: str,
-        project_id: str,
         cloud: str,
+        project_id: Optional[str] = None,
         scoped_cloud: Optional[str] = None,
+        domain_id: str = "default",
+        role: str = "member",
         connect: Optional[Callable[..., Any]] = None,
     ) -> None:
-        """Connect to ``scoped_cloud``, or re-scope ``cloud`` to the project."""
+        """Remember where to work; ``open`` connects."""
         if connect is None:
             import openstack  # noqa: PLC0415 — heavy, and only the agent needs it
 
             connect = openstack.connect
-        if scoped_cloud:
-            self.conn = connect(cloud=scoped_cloud)
-        else:
-            # A bare string is taken for a project name; the id goes in a dict.
-            self.conn = connect(cloud=cloud).connect_as_project({"id": project_id})
-        self.operation = operation
+        self._connect = connect
+        self.cloud, self.scoped_cloud = cloud, scoped_cloud
         self.project_id = project_id
+        self.domain_id, self.role = domain_id, role
+        self.operation = operation
         self.marker = marker(operation)
         self.metadata = {"drim-operation": operation}
+        self._admin: Any = None
+        self.conn: Any = None
+
+    @property
+    def admin(self) -> Any:
+        """The agent's own (admin) connection."""
+        if self._admin is None:
+            self._admin = self._connect(cloud=self.cloud)
+        return self._admin
+
+    def _scope(self, project_id: str) -> None:
+        # A bare string is taken for a project name; the id goes in a dict.
+        self.conn = self.admin.connect_as_project({"id": project_id})
+        self.project_id = project_id
+
+    def open(self) -> Optional[str]:
+        """Connect to the run's tenant; returns the project when it was made here."""
+        if self.scoped_cloud:
+            self.conn = self._connect(cloud=self.scoped_cloud)
+            self.project_id = self.conn.current_project_id
+            return None
+        if self.project_id:
+            self._scope(self.project_id)
+            return None
+        identity = self.admin.identity
+        project = identity.create_project(
+            name=project_name(self.operation),
+            domain_id=self.domain_id,
+            description=self.marker,
+            is_enabled=True,
+        )
+        try:
+            role = identity.find_role(self.role, ignore_missing=False)
+            identity.assign_project_role_to_user(project, self.admin.current_user_id, role)
+            self._scope(project.id)
+        except Exception:
+            identity.delete_project(project.id, ignore_missing=True)
+            raise
+        return project.id
+
+    def set_quotas(self, **limits: int) -> None:
+        """Quotas of a project made for the run: what it needs, a little more."""
+        admin, project = self.admin, self.project_id
+        admin.set_compute_quotas(
+            project,
+            instances=limits["instances"],
+            cores=limits["cores"],
+            ram=limits["ram"],
+            key_pairs=limits.get("key_pairs", 10),
+        )
+        admin.set_volume_quotas(
+            project, volumes=limits["volumes"], gigabytes=limits["gigabytes"], snapshots=0
+        )
+        admin.set_network_quotas(
+            project,
+            network=limits["networks"],
+            subnet=limits["networks"],
+            port=limits["ports"],
+            security_group=limits["groups"],
+            security_group_rule=limits["rules"],
+            router=0,
+            floatingip=0,
+        )
+
+    def flavor(self, name_or_id: str) -> tuple[str, int, int]:
+        """A flavor's id, vCPUs and RAM (MiB)."""
+        found = self.conn.compute.find_flavor(name_or_id, ignore_missing=False)
+        return found.id, int(found.vcpus or 0), int(found.ram or 0)
+
+    def create_keypair(self, name: str, public_key: str) -> str:
+        """Import the run's public key; returns its name."""
+        return self.conn.compute.create_keypair(name=name, public_key=public_key).name
 
     # --- waiting -------------------------------------------------------
 
@@ -91,7 +175,7 @@ class Sandbox:
         """A flavor by name or id."""
         return self.conn.compute.find_flavor(name_or_id, ignore_missing=False).id
 
-    def smallest_flavor(self, cpu: int, ram_mib: int) -> str:
+    def smallest_flavor(self, cpu: int, ram_mib: int) -> tuple[str, int, int]:
         """The smallest enabled flavor with at least ``cpu`` vCPUs and ``ram_mib``."""
         candidates = [
             flavor
@@ -104,7 +188,7 @@ class Sandbox:
             msg = f"no flavor has {cpu} vCPUs and {ram_mib} MiB"
             raise LookupError(msg)
         best = min(candidates, key=lambda f: (f.vcpus, f.ram, f.disk or 0, f.name))
-        return best.id
+        return best.id, int(best.vcpus), int(best.ram)
 
     def image_id(self, name_or_id: str) -> str:
         """An image by name or id."""
@@ -236,6 +320,7 @@ class Sandbox:
         volumes: Optional[list[str]] = None,
         image_id: Optional[str] = None,
         user_data: Optional[str] = None,
+        key_name: Optional[str] = None,
     ) -> str:
         """Boot from ``volumes`` (root first, data in order) or from ``image_id``."""
         attrs: dict[str, Any] = {
@@ -258,6 +343,8 @@ class Sandbox:
             ]
         else:
             attrs["image_id"] = image_id
+        if key_name:
+            attrs["key_name"] = key_name
         if user_data:
             attrs["user_data"] = base64.b64encode(user_data.encode()).decode()
         return self.conn.compute.create_server(**attrs).id
@@ -314,6 +401,29 @@ class Sandbox:
         """Delete a network with its subnets."""
         self.conn.network.delete_network(network_id, ignore_missing=True)
 
+    def delete_keypair(self, name: str) -> None:
+        """Delete the run's keypair."""
+        self.conn.compute.delete_keypair(name, ignore_missing=True)
+
+    def delete_project(self, project_id: str) -> None:
+        """Empty a run's project of anything left, then delete it."""
+        if self.conn is None or self.project_id != project_id:
+            self._scope(project_id)
+        left = self.leftovers(everything=True)
+        left["keypairs"] = [
+            k.name
+            for k in self.conn.compute.keypairs()
+            if k.name.startswith(prefix(self.operation))
+        ]
+        for kind in KINDS[:-1]:
+            for resource_id in left[kind]:
+                try:
+                    self.delete(kind, resource_id)
+                except Exception:
+                    # The project goes regardless; a straggler is logged.
+                    logger.exception("Could not delete %s %s", kind, resource_id)
+        self.admin.identity.delete_project(project_id, ignore_missing=True)
+
     def delete(self, kind: str, resource_id: str) -> None:
         """Delete one resource of a ``KINDS`` kind."""
         {
@@ -323,12 +433,41 @@ class Sandbox:
             "images": self.delete_image,
             "groups": self.delete_group,
             "networks": self.delete_network,
+            "keypairs": self.delete_keypair,
+            "projects": self.delete_project,
         }[kind](resource_id)
 
-    def leftovers(self) -> dict[str, list[str]]:
-        """What a run of this operation made and did not delete."""
+    def find_project(self) -> Optional[str]:
+        """The project a run of this operation made, if it is still there."""
+        for project in self.admin.identity.projects(name=project_name(self.operation)):
+            if project.description == self.marker:
+                return project.id
+        return None
+
+    def leftovers(self, everything: bool = False) -> dict[str, list[str]]:
+        """What a run of this operation made and did not delete.
+
+        ``everything``: all that the (run's own) project holds, including the
+        default security group Neutron made in it.
+        """
         name = prefix(self.operation)
         found: dict[str, list[str]] = {kind: [] for kind in KINDS}
+        if everything:
+            net = self.conn.network
+            found["servers"] = [s.id for s in self.conn.compute.servers()]
+            found["ports"] = [
+                p.id
+                for p in net.ports(project_id=self.project_id)
+                if not str(p.device_owner or "").startswith("network:")
+            ]
+            found["volumes"] = [v.id for v in self.conn.block_storage.volumes()]
+            found["images"] = [i.id for i in self.conn.image.images(owner=self.project_id)]
+            found["groups"] = [g.id for g in net.security_groups(project_id=self.project_id)]
+            found["networks"] = [n.id for n in net.networks(project_id=self.project_id)]
+            return found
+        found["keypairs"] = [
+            k.name for k in self.conn.compute.keypairs() if k.name.startswith(name)
+        ]
         net = self.conn.network
         found["servers"] = [
             s.id
