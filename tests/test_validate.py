@@ -950,3 +950,38 @@ def test_print_fingerprint_shows_the_key_to_register_without_contacting_waldur(k
     assert "BEGIN PUBLIC KEY" in out[1]
     path.write_text(yaml.safe_dump({"waldur_api_url": "http://w/", "waldur_api_token": "t", "stores": []}))
     assert agent_module.main(["-c", str(path), "--print-fingerprint"]) == 2
+
+
+def test_a_port_the_source_left_unfiltered_keeps_port_security_with_an_open_group(setup):
+    import time
+
+    make, s3, boxes, _, config = setup
+    cmd = command("backup", TASK)
+    cmd["manifest"]["spec"]["components"][0]["topology"]["interfaces"][0]["portSecurity"] = False
+    time.sleep(1.1)
+    backup = FakeWaldur([{"uuid": TASK, "state": "PENDING", "last_seq": -1}], cmd)
+    agent_module.Agent(config, backup, FakeCloud, lambda *a: s3).poll()
+
+    def configure(box):
+        box.port_security = {}
+        original = box.create_port
+
+        def create_port(name, network_id, subnet_id, address, groups, port_security=True):
+            port, ip = original(name, network_id, subnet_id, address, groups, port_security)
+            box.port_security[name] = (port_security, list(groups))
+            return port, ip
+
+        box.create_port = create_port
+
+    agent, waldur = make(configure=configure)
+    agent.poll()
+    assert waldur.events[-1]["event"] == "completed"
+    box = boxes[-1]
+    assert all(on for on, _ in box.port_security.values())
+    web = next(v for k, v in box.port_security.items() if k.endswith("web-1-0"))
+    open_group = web[1][0]
+    rules = [r for g, r in box.rules if g == open_group]
+    assert {(r["direction"], r["ethertype"]) for r in rules} == {
+        ("ingress", "IPv4"), ("ingress", "IPv6"), ("egress", "IPv4"), ("egress", "IPv6"),
+    }
+    assert all(set(r) == {"direction", "ethertype"} for r in rules)

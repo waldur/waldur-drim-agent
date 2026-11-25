@@ -548,6 +548,7 @@ class Restore:
         self.clone_started: Optional[float] = None
         self.volume_gib: dict[tuple[str, int], int] = {}
         self.flavors: dict[str, tuple[str, int, int]] = {}
+        self._open_group_id = ""
 
     def check_abort(self) -> None:
         """Stop if Waldur asked to."""
@@ -778,6 +779,15 @@ class Restore:
         with self._lock:
             volumes[(component["name"], number)] = volume_id
         self._report_disk(component["name"], path, "stored", raw_total, raw_total)
+
+    def _open_group(self) -> str:
+        """A group that admits everything, for ports the source left unfiltered."""
+        if not self._open_group_id:
+            self._open_group_id = self._made("groups", self.box.create_security_group(self._name("sg", "open")))
+            for direction in ("ingress", "egress"):
+                for ethertype in ("IPv4", "IPv6"):
+                    self.box.add_rule(self._open_group_id, direction=direction, ethertype=ethertype)
+        return self._open_group_id
 
     def _rules(
         self,
@@ -1197,15 +1207,21 @@ class Validation(Restore):
                 captured = next(
                     (a["ip"] for a in row.get("addresses") or [] if a.get("ip")), None
                 )
-                security = row.get("portSecurity", True)
+                groups_of_port = [group_ids[g] for g in row.get("securityGroups") or [] if g in group_ids]
+                if not row.get("portSecurity", True):
+                    # Port security stays on even where the source had it off:
+                    # without it a restored guest could take the probe's
+                    # address and read the probe's user-data (the run's key)
+                    # from the metadata service. An allow-all group keeps
+                    # the source's "no filtering" otherwise.
+                    groups_of_port = [self._open_group()]
                 port_id, ip = self.box.create_port(
                     self._name(name, str(number)),
                     network_id,
                     subnet_id,
                     captured if settings.addressing == "source" else None,
-                    [group_ids[g] for g in row.get("securityGroups") or [] if g in group_ids]
-                    + [admit],
-                    port_security=security,
+                    groups_of_port + [admit],
+                    port_security=True,
                 )
                 self._made("ports", port_id)
                 ports[name].append(port_id)

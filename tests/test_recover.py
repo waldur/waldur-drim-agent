@@ -573,3 +573,28 @@ def test_a_hostile_revision_or_index_path_is_refused_before_anything_is_made(set
     assert waldur.events[-1]["reasonCode"] == "validation-failed"
     assert waldur.events[-1]["detail"] == {"artifact": "index.json"}
     assert boxes[-1].made == []
+
+
+def test_no_key_goes_into_a_recovery_with_an_unfiltered_port(setup, monkeypatch):
+    import time
+
+    make, boxes, config, _ = setup
+    agent, _ = make(gates=[])
+    s3 = agent.s3_factory()
+    backup_command = command("backup", BACKUP_TASK)
+    backup_command["manifest"] = package_manifest()
+    backup_command["manifest"]["spec"]["components"][0]["topology"]["interfaces"][0]["portSecurity"] = False
+    time.sleep(1.1)  # a newer revision
+    backup = FakeWaldur([{"uuid": BACKUP_TASK, "state": "PENDING", "last_seq": -1}], backup_command)
+    agent_module.Agent(config, backup, FakeCloud, lambda *a: s3).poll()
+    revision = backup.events[-2]["revision"]
+    original = recover.startup_gates
+    monkeypatch.setattr(recover, "startup_gates", lambda found, vms: [{**r, "from": "db-1"} for r in original(found, vms)])
+    agent, waldur = make(gates=[])
+    waldur._command["parameters"] = {"revision": revision, "profile": "dr-site"}
+    agent.poll()
+    assert names(waldur)[-1] == "completed"
+    box = boxes[-1]
+    assert all(s["key_name"] is None for s in box.servers.values())
+    probe = [s for s in box.servers.values() if s["user_data"]][0]
+    assert [r["host"] for r in plan_of(probe["user_data"])["rows"]] == [None]

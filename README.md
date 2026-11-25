@@ -321,6 +321,24 @@ signing_key_path: /etc/drim-agent/signing.pem
 The agent's OpenStack account must be able to create and delete projects and
 assign roles (an admin), unless `project_id` is set.
 
+**Use the per-run project (the default), or a dedicated one nobody else can
+reach.** The probe's user-data holds the run's private SSH key, and
+cloud-init keeps user-data on the instance and in the metadata service for
+as long as the probe exists: anyone with access to the project (or to the
+probe's console and disks) can read it while the run lasts. With the default,
+the project, the probe and the key are deleted at the end of every run.
+`validation.project_id` must name a project used for validations only, with
+no other members.
+
+Inside the run, port security stays **on** for every restored port, even
+where the source had it off (`portSecurity: false`): such a port gets an
+allow-all security group instead, which keeps the source's "no filtering"
+for traffic but keeps Neutron's anti-spoofing, so a restored guest cannot
+take the probe's address and read its user-data. A recovery keeps the
+captured setting for the system it hands over, and if any recovered port has
+port security off it checks every startup gate from the probe itself, so the
+run's key is never needed and no key goes into a recovered guest.
+
 ### Signed evidence
 
 Each run writes three objects next to the package it validated, under

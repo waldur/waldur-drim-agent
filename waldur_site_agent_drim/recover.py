@@ -673,6 +673,21 @@ class Recovery(Restore):
                     "script": gate_script(gate["check"], target_ip, gate["port"], gate["path"]),
                 }
             )
+        unfiltered = any(
+            not row.get("portSecurity", True) for rows_ in network["interfaces"].values() for row in rows_
+        )
+        if key_holders and unfiltered:
+            # A port without port security could take the probe's address and
+            # read its user-data, which would hold the run's key: check
+            # every gate from the probe instead.
+            logger.info("A recovered port has port security off; startup gates are checked from the probe")
+            key_holders.clear()
+            for row in rows:
+                if row["host"]:
+                    gate = next(g for g in gates if g["edge"] == row["edge"])
+                    target_ip = next(iter(addresses[gate["target"]].values()))
+                    row["host"] = None
+                    row["script"] = gate_script(gate["check"], target_ip, gate["port"], gate["path"])
         keypair = None
         if rows:
             keypair = self._start_probe(rows, network, len(batches), bool(key_holders))
