@@ -61,7 +61,8 @@ class Sandbox:
         if scoped_cloud:
             self.conn = connect(cloud=scoped_cloud)
         else:
-            self.conn = connect(cloud=cloud).connect_as_project(project_id)
+            # A bare string is taken for a project name; the id goes in a dict.
+            self.conn = connect(cloud=cloud).connect_as_project({"id": project_id})
         self.operation = operation
         self.project_id = project_id
         self.marker = marker(operation)

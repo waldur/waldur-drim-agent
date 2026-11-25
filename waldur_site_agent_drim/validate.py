@@ -630,6 +630,7 @@ class Validation:
         check out, a volume from each. A few at a time, both passes."""
         self._done = 0
         self._total = len(jobs) or 1
+        self._reading: dict[str, float] = {}
         self._verified_at = time.monotonic()
         images: dict[tuple[str, int], str] = {}
         self._parallel(jobs, lambda job: self._restore_one(reader, revision, index, job, images))
@@ -717,15 +718,20 @@ class Validation:
             raise ChecksumMismatch(path)
         with self._lock:
             images[job[0]["name"], number] = image_id
+            self._reading[path] = 1.0
 
     def _report_disk(self, component: str, path: str, step: str, done: int, total: int) -> None:
         with self._lock:
+            if step == "reading":
+                self._reading[path] = min(1.0, done / total) if total else 0.0
             if step == "stored":
                 self._done += 1
             done_items = self._done
+            # Streaming into Glance is most of the work; volumes the rest.
+            share = (40 * sum(self._reading.values()) + 10 * done_items) / self._total
         self._progress(
             "restore",
-            5 + int(50 * done_items / self._total),
+            5 + int(share),
             component=component,
             artifact=path,
             step=step,
