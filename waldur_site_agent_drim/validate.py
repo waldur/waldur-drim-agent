@@ -296,7 +296,7 @@ def boot_state(text: str) -> Optional[str]:
     return None
 
 
-def probe_user_data(private_key: str, plan: dict[str, Any]) -> str:
+def probe_user_data(private_key: str, plan: dict[str, Any], script: str = PROBE_SCRIPT) -> str:
     """The cloud-config of the probe VM: the run's key, the plan, the script."""
 
     def entry(path: str, mode: str, data: str) -> list[str]:
@@ -313,7 +313,7 @@ def probe_user_data(private_key: str, plan: dict[str, Any]) -> str:
             "write_files:",
             *entry("/run/drim/key", "0600", private_key),
             *entry("/run/drim/plan.json", "0600", json.dumps(plan, separators=(",", ":"))),
-            *entry("/run/drim/probe.py", "0700", PROBE_SCRIPT),
+            *entry("/run/drim/probe.py", "0700", script),
             "runcmd:",
             "  - [python3, /run/drim/probe.py]",
             "",
@@ -465,8 +465,12 @@ def teardown(box: Any, created: dict[str, list[str]]) -> bool:
     return clean
 
 
-class Validation:
-    """One validation run."""
+class Restore:
+    """A package revision restored into an OpenStack project: the steps a
+    validation and a recovery share. Disks stream from the store into Glance,
+    checked on the way, and become volumes; security groups are recreated
+    with their rules; servers boot level by level. Everything made is
+    recorded in ``created`` for teardown."""
 
     def __init__(  # noqa: PLR0913
         self,
@@ -475,42 +479,27 @@ class Validation:
         s3: Any,
         emit: Callable[..., Any],
         abort_requested: Callable[[], bool],
-        producer_version: str,
-        signer: Signer,
         settings: Any,
         parallel_restores: int = 4,
         sleep: Callable[[float], None] = time.sleep,
-        schema_path: Optional[str] = None,
     ) -> None:
-        """Prepare a run of ``command`` in ``box`` (a ``Sandbox``)."""
+        """Prepare a restore of ``command`` in ``box`` (a ``Sandbox``)."""
         self.command = command
         self.operation = command["taskId"]
         self.box, self.s3, self.emit = box, s3, emit
         self.abort_requested = abort_requested
-        self.producer_version = producer_version
-        self.signer = signer
         self.settings = settings
         self.parallel_restores = max(1, parallel_restores)
         self.sleep = sleep
-        self.schema_path = schema_path
         self.prefix = sandbox.prefix(self.operation)
         self.created: dict[str, list[str]] = {kind: [] for kind in sandbox.KINDS}
-        self.checks: list[Check] = []
-        self.durations: dict[str, float] = {}
         self.artifacts: list[dict[str, Any]] = []
-        self.group_fidelity: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._percent = 0
         self._stop = threading.Event()
         self.clone_started: Optional[float] = None
         self.volume_gib: dict[tuple[str, int], int] = {}
         self.flavors: dict[str, tuple[str, int, int]] = {}
-        self.probe_flavor: tuple[str, int, int] = ("", 0, 0)
-        self.private_key = ""
-        self.keypair = ""
-        self._probe_boot = 0.0
-
-    # --- plumbing ------------------------------------------------------
 
     def check_abort(self) -> None:
         """Stop if Waldur asked to."""
@@ -532,55 +521,11 @@ class Validation:
                 fields["detail"] = detail
             self.emit("progress", **fields)
 
-    def _add(self, check: Check) -> Check:
-        names = {c.name for c in self.checks}
-        if check.name in names:
-            n = 2
-            while f"{check.name} #{n}" in names:
-                n += 1
-            check.name = f"{check.name} #{n}"
-        self.checks.append(check)
-        return check
-
     def _name(self, *parts: str) -> str:
         return (self.prefix + "-".join(parts))[:255]
 
-    # --- the run -------------------------------------------------------
-
-    def run(self) -> dict[str, Any]:
-        """Validate; returns the ``validation-summary`` fields."""
-        started_at = datetime.now(timezone.utc)
-        store = self.command["store"]
-        reader = package.PackageReader(self.s3, store["bucket"], self.command["infosystemId"])
-        revision = self._revision(reader)
-        try:
-            index_bytes = reader.read(revision, "index.json")
-        except Exception as e:
-            if _missing(e):
-                msg = f"the store has no package revision {revision}"
-                raise Precondition(msg) from e
-            raise
-        index_sha = hashlib.sha256(index_bytes).hexdigest()
-        index = json.loads(index_bytes)
-        expected = (self.command.get("parameters") or {}).get("indexChecksum")
-        torn_down = True
-        clone_seconds = 0.0
-        t0 = time.monotonic()
-        try:
-            manifest = self._package_level(reader, revision, index, index_sha, expected)
-            if manifest is not None:
-                self._restore_and_check(reader, revision, index, manifest, t0)
-        finally:
-            if any(self.created.values()):
-                self._progress("cleanup", 97)
-                torn_down = teardown(self.box, self.created)
-                if self.clone_started is not None:
-                    clone_seconds = time.monotonic() - self.clone_started
-        for level in LEVELS:
-            self.durations.setdefault(level, 0.0)
-        return self._finish(
-            reader, revision, index, index_sha, expected, started_at, clone_seconds, torn_down
-        )
+    def _volume_name(self, component: str, number: int) -> str:
+        return self._name(component, str(number))
 
     def _revision(self, reader: package.PackageReader) -> str:
         wanted = (self.command.get("parameters") or {}).get("revision")
@@ -598,168 +543,11 @@ class Validation:
         msg = "the store holds no complete package of this infosystem"
         raise Precondition(msg)
 
-    # --- level 1: package ----------------------------------------------
-
-    def _package_level(
-        self,
-        reader: package.PackageReader,
-        revision: str,
-        index: dict[str, Any],
-        index_sha: str,
-        expected: Optional[str],
-    ) -> Optional[dict[str, Any]]:
-        """Index, small artifacts and schema; the manifest when all is well."""
-        t0 = time.monotonic()
-        ok = True
-        if expected:
-            match = expected.lower() == index_sha
-            ok = ok and match
-            self._add(Check("package", "index-checksum", PASSED if match else FAILED))
-        artifacts = index.get("artifacts") or {}
-        small = {p: e for p, e in artifacts.items() if e.get("compression", "none") == "none"}
-        bad = []
-        for number, (path, entry) in enumerate(sorted(small.items())):
-            self.check_abort()
-            self._progress(
-                "verify",
-                2,
-                artifact=path,
-                step="reading",
-                itemsDone=number,
-                itemsTotal=len(artifacts),
-            )
-            try:
-                data = reader.read(revision, path)
-            except Exception as e:
-                if not _missing(e):
-                    raise
-                data = None
-            good = (
-                data is not None
-                and len(data) == entry.get("sizeBytes")
-                and hashlib.sha256(data).hexdigest() == entry.get("sha256")
-            )
-            self.artifacts.append({"path": path, "verdict": PASSED if good else FAILED})
-            if not good:
-                bad.append(path)
-        manifest = None
-        if "manifest.yaml" not in small:
-            bad.append("manifest.yaml")
-        elif "manifest.yaml" not in bad:
-            manifest = yaml.safe_load(reader.read(revision, "manifest.yaml"))
-        missing = self._missing_disks(manifest, artifacts) if manifest else []
-        bad.extend(missing)
-        self.artifacts.extend({"path": p, "verdict": FAILED} for p in missing)
-        if bad or not ok:
-            # Nothing is restored from a package that does not check out.
-            self._add(Check("package", "checksum", FAILED, failedArtifacts=len(bad)))
-            self.durations["package"] = time.monotonic() - t0
-            self._skip_rest(manifest, from_level=1)
-            return None
-        self._add(self._schema_check(reader, revision, manifest, small))
-        return manifest
-
-    def _schema_check(
-        self,
-        reader: package.PackageReader,
-        revision: str,
-        manifest: Any,
-        small: dict[str, Any],
-    ) -> Check:
-        """The manifest against the schema the package ships, else the configured one."""
-        import jsonschema  # noqa: PLC0415
-
-        shipped = "representation-info/drim-schema-v1beta1.json"
-        if shipped in small:
-            schema = json.loads(reader.read(revision, shipped))
-            origin = "package"
-        elif self.schema_path:
-            schema = json.loads(Path(self.schema_path).read_text())
-            origin = "configured"
-        else:
-            return Check("package", "manifest-schema", SKIPPED, reason="no-schema")
-        errors = list(jsonschema.Draft202012Validator(schema).iter_errors(manifest))
-        return Check(
-            "package",
-            "manifest-schema",
-            FAILED if errors else PASSED,
-            errors=len(errors),
-            schema=origin,
-        )
-
     @staticmethod
     def _vms(manifest: dict[str, Any]) -> list[dict[str, Any]]:
         return [
             c for c in (manifest.get("spec") or {}).get("components") or [] if c.get("type") == "vm"
         ]
-
-    def _missing_disks(self, manifest: dict[str, Any], artifacts: dict[str, Any]) -> list[str]:
-        missing = []
-        for component in self._vms(manifest):
-            for index in range(len(component.get("disks") or [])):
-                path = f"snapshots/vm/{component['name']}/disk-{index}"
-                if path not in artifacts:
-                    missing.append(path)
-        return missing
-
-    def _skip_rest(self, manifest: Optional[dict[str, Any]], from_level: int) -> None:
-        """Every check of the levels after a failed one: not run."""
-        for level in LEVELS[from_level:]:
-            for check in self._declared(manifest, level):
-                self._add(Check(level, check_name(check), SKIPPED, reason="not-run"))
-
-    def _declared(self, manifest: Optional[dict[str, Any]], level: str) -> list[dict[str, Any]]:
-        """A level's checks: the package's manifest, the current policy's application checks."""
-        if level == "application":
-            current = _level_checks(self.command.get("manifest"), level)
-            if current:
-                return current
-        if level == "infrastructure" and manifest is not None:
-            declared = _level_checks(manifest, level)
-            named = {c.get("target") for c in declared if c.get("type") == "vm-running"}
-            # Every VM is booted, declared or not.
-            declared += [
-                {"type": "vm-running", "target": c["name"]}
-                for c in self._vms(manifest)
-                if c["name"] not in named
-            ]
-            return declared
-        return _level_checks(manifest, level)
-
-    # --- restore and levels 2-4 ----------------------------------------
-
-    def _restore_and_check(
-        self,
-        reader: package.PackageReader,
-        revision: str,
-        index: dict[str, Any],
-        manifest: dict[str, Any],
-        t0: float,
-    ) -> None:
-        vms = self._vms(manifest)
-        jobs = [
-            (component, number)
-            for component in vms
-            for number in range(len(component.get("disks") or []))
-        ]
-        self._open(index, vms)
-        volumes: dict[tuple[str, int], str] = {}
-        try:
-            self._restore_disks(reader, revision, index, jobs, volumes)
-        except ChecksumMismatch as e:
-            self.artifacts.append({"path": e.path, "verdict": FAILED})
-            self._add(Check("package", "checksum", FAILED, failedArtifacts=1))
-            self.durations["package"] = time.monotonic() - t0
-            self._skip_rest(manifest, from_level=1)
-            return
-        self._add(Check("package", "checksum", PASSED, artifacts=len(self.artifacts)))
-        self.durations["package"] = self._verified_at - t0
-
-        t1 = time.monotonic()
-        network = self._network(manifest, vms)
-        boot = self._boot(manifest, vms, volumes, network)
-        self.durations["infrastructure"] = time.monotonic() - t1
-        self._guest_levels(manifest, vms, network, boot)
 
     def _restore_disks(
         self,
@@ -933,12 +721,343 @@ class Validation:
         volume_id = self._made(
             "volumes",
             self.box.create_volume(
-                self._name(component["name"], str(number)), images[component["name"], number], size_gib
+                self._volume_name(component["name"], number), images[component["name"], number], size_gib
             ),
         )
         with self._lock:
             volumes[(component["name"], number)] = volume_id
         self._report_disk(component["name"], path, "stored", raw_total, raw_total)
+
+    def _rules(
+        self,
+        group_id: str,
+        name: str,
+        rules: list[dict[str, Any]],
+        group_ids: dict[str, str],
+        cidr_map: dict[str, str],
+    ) -> dict[str, Any]:
+        """Recreate a group's rules; how faithfully, per §6.8a(1)."""
+        counts: dict[str, Any] = {"name": name, "faithful": 0, "degraded": 0, "dropped": 0}
+        for rule in rules:
+            args: dict[str, Any] = {
+                "direction": rule.get("direction") or "ingress",
+                "ethertype": rule.get("ethertype") or "IPv4",
+            }
+            protocol = rule.get("protocol") or "any"
+            if protocol != "any":
+                args["protocol"] = protocol
+            ports = str(rule.get("ports") or "")
+            if ports:
+                low, _, high = ports.partition("-")
+                args["port_range_min"] = int(low)
+                args["port_range_max"] = int(high or low)
+            fidelity = "faithful"
+            if rule.get("remoteRef"):
+                args["remote_group_id"] = group_ids[rule["remoteRef"]]
+            elif rule.get("remote"):
+                remote = rule["remote"]
+                if remote in cidr_map:
+                    args["remote_ip_prefix"] = cidr_map[remote]
+                else:
+                    args["remote_ip_prefix"] = remote
+                    if remote not in ("0.0.0.0/0", "::/0"):
+                        fidelity = "degraded"  # an unmapped literal range
+            try:
+                self.box.add_rule(group_id, **args)
+            except Exception as e:
+                logger.info("Group %s: a rule was dropped (%s)", name, type(e).__name__)
+                fidelity = "dropped"
+            counts[fidelity] += 1
+        return counts
+
+    def _disk_gib(self, index: dict[str, Any], component: dict[str, Any], number: int) -> int:
+        entry = index["artifacts"][f"snapshots/vm/{component['name']}/disk-{number}"]
+        raw = int(entry.get("uncompressedSizeBytes") or entry.get("sizeBytes") or 0)
+        disk = component["disks"][number]
+        return max(int(disk.get("sizeGiB") or 0), math.ceil(raw / GIB), 1)
+
+    def _flavor(self, component: dict[str, Any]) -> tuple[str, int, int]:
+        override = (self.settings.flavor_overrides or {}).get(component["name"])
+        if override:
+            return self.box.flavor(override)
+        requirements = component.get("requirements") or {}
+        cpu = int(requirements.get("cpu") or 1)
+        ram_mib = int(math.ceil(float(requirements.get("memoryGiB") or 0.5) * 1024))
+        return self.box.smallest_flavor(cpu, ram_mib)
+
+    def _wait_booted(self, servers: dict[str, str]) -> dict[str, tuple[Optional[str], Optional[str]]]:
+        """Each server to ACTIVE and what its console says: booted (PASSED),
+        broken (FAILED), or nothing conclusive (None, why)."""
+        timeout = self.settings.boot_timeout
+        started = time.monotonic()
+        active_at: dict[str, float] = {}
+        results: dict[str, tuple[Optional[str], Optional[str]]] = {}
+        while len(results) < len(servers):
+            self.check_abort()
+            now = time.monotonic()
+            for name, server_id in servers.items():
+                if name in results:
+                    continue
+                if name not in active_at:
+                    status = self.box.server_status(server_id)
+                    if status == "ERROR":
+                        results[name] = (FAILED, "server-error")
+                        continue
+                    if status != "ACTIVE":
+                        if now - started > timeout:
+                            results[name] = (FAILED, "not-active")
+                        continue
+                    active_at[name] = now
+                text = self.box.console(server_id)
+                state = boot_state(text)
+                if state == "booted":
+                    results[name] = (PASSED, None)
+                elif state == "failed":
+                    results[name] = (FAILED, "boot-failed")
+                elif not text.strip() and now - active_at[name] > min(timeout, SILENT_CONSOLE_SECONDS):
+                    results[name] = (None, "no-console-output")
+                elif now - started > timeout:
+                    results[name] = (None, "no-boot-marker")
+            if len(results) < len(servers):
+                self.sleep(POLL_SECONDS)
+        return results
+
+
+class Validation(Restore):
+    """One validation run."""
+
+    def __init__(  # noqa: PLR0913
+        self,
+        command: dict[str, Any],
+        box: Any,
+        s3: Any,
+        emit: Callable[..., Any],
+        abort_requested: Callable[[], bool],
+        producer_version: str,
+        signer: Signer,
+        settings: Any,
+        parallel_restores: int = 4,
+        sleep: Callable[[float], None] = time.sleep,
+        schema_path: Optional[str] = None,
+    ) -> None:
+        """Prepare a run of ``command`` in ``box`` (a ``Sandbox``)."""
+        super().__init__(command, box, s3, emit, abort_requested, settings, parallel_restores, sleep)
+        self.producer_version = producer_version
+        self.signer = signer
+        self.schema_path = schema_path
+        self.checks: list[Check] = []
+        self.durations: dict[str, float] = {}
+        self.group_fidelity: list[dict[str, Any]] = []
+        self.probe_flavor: tuple[str, int, int] = ("", 0, 0)
+        self.private_key = ""
+        self.keypair = ""
+        self._probe_boot = 0.0
+
+    # --- plumbing ------------------------------------------------------
+
+    def _add(self, check: Check) -> Check:
+        names = {c.name for c in self.checks}
+        if check.name in names:
+            n = 2
+            while f"{check.name} #{n}" in names:
+                n += 1
+            check.name = f"{check.name} #{n}"
+        self.checks.append(check)
+        return check
+
+    # --- the run -------------------------------------------------------
+
+    def run(self) -> dict[str, Any]:
+        """Validate; returns the ``validation-summary`` fields."""
+        started_at = datetime.now(timezone.utc)
+        store = self.command["store"]
+        reader = package.PackageReader(self.s3, store["bucket"], self.command["infosystemId"])
+        revision = self._revision(reader)
+        try:
+            index_bytes = reader.read(revision, "index.json")
+        except Exception as e:
+            if _missing(e):
+                msg = f"the store has no package revision {revision}"
+                raise Precondition(msg) from e
+            raise
+        index_sha = hashlib.sha256(index_bytes).hexdigest()
+        index = json.loads(index_bytes)
+        expected = (self.command.get("parameters") or {}).get("indexChecksum")
+        torn_down = True
+        clone_seconds = 0.0
+        t0 = time.monotonic()
+        try:
+            manifest = self._package_level(reader, revision, index, index_sha, expected)
+            if manifest is not None:
+                self._restore_and_check(reader, revision, index, manifest, t0)
+        finally:
+            if any(self.created.values()):
+                self._progress("cleanup", 97)
+                torn_down = teardown(self.box, self.created)
+                if self.clone_started is not None:
+                    clone_seconds = time.monotonic() - self.clone_started
+        for level in LEVELS:
+            self.durations.setdefault(level, 0.0)
+        return self._finish(
+            reader, revision, index, index_sha, expected, started_at, clone_seconds, torn_down
+        )
+
+    # --- level 1: package ----------------------------------------------
+
+    def _package_level(
+        self,
+        reader: package.PackageReader,
+        revision: str,
+        index: dict[str, Any],
+        index_sha: str,
+        expected: Optional[str],
+    ) -> Optional[dict[str, Any]]:
+        """Index, small artifacts and schema; the manifest when all is well."""
+        t0 = time.monotonic()
+        ok = True
+        if expected:
+            match = expected.lower() == index_sha
+            ok = ok and match
+            self._add(Check("package", "index-checksum", PASSED if match else FAILED))
+        artifacts = index.get("artifacts") or {}
+        small = {p: e for p, e in artifacts.items() if e.get("compression", "none") == "none"}
+        bad = []
+        for number, (path, entry) in enumerate(sorted(small.items())):
+            self.check_abort()
+            self._progress(
+                "verify",
+                2,
+                artifact=path,
+                step="reading",
+                itemsDone=number,
+                itemsTotal=len(artifacts),
+            )
+            try:
+                data = reader.read(revision, path)
+            except Exception as e:
+                if not _missing(e):
+                    raise
+                data = None
+            good = (
+                data is not None
+                and len(data) == entry.get("sizeBytes")
+                and hashlib.sha256(data).hexdigest() == entry.get("sha256")
+            )
+            self.artifacts.append({"path": path, "verdict": PASSED if good else FAILED})
+            if not good:
+                bad.append(path)
+        manifest = None
+        if "manifest.yaml" not in small:
+            bad.append("manifest.yaml")
+        elif "manifest.yaml" not in bad:
+            manifest = yaml.safe_load(reader.read(revision, "manifest.yaml"))
+        missing = self._missing_disks(manifest, artifacts) if manifest else []
+        bad.extend(missing)
+        self.artifacts.extend({"path": p, "verdict": FAILED} for p in missing)
+        if bad or not ok:
+            # Nothing is restored from a package that does not check out.
+            self._add(Check("package", "checksum", FAILED, failedArtifacts=len(bad)))
+            self.durations["package"] = time.monotonic() - t0
+            self._skip_rest(manifest, from_level=1)
+            return None
+        self._add(self._schema_check(reader, revision, manifest, small))
+        return manifest
+
+    def _schema_check(
+        self,
+        reader: package.PackageReader,
+        revision: str,
+        manifest: Any,
+        small: dict[str, Any],
+    ) -> Check:
+        """The manifest against the schema the package ships, else the configured one."""
+        import jsonschema  # noqa: PLC0415
+
+        shipped = "representation-info/drim-schema-v1beta1.json"
+        if shipped in small:
+            schema = json.loads(reader.read(revision, shipped))
+            origin = "package"
+        elif self.schema_path:
+            schema = json.loads(Path(self.schema_path).read_text())
+            origin = "configured"
+        else:
+            return Check("package", "manifest-schema", SKIPPED, reason="no-schema")
+        errors = list(jsonschema.Draft202012Validator(schema).iter_errors(manifest))
+        return Check(
+            "package",
+            "manifest-schema",
+            FAILED if errors else PASSED,
+            errors=len(errors),
+            schema=origin,
+        )
+
+    def _missing_disks(self, manifest: dict[str, Any], artifacts: dict[str, Any]) -> list[str]:
+        missing = []
+        for component in self._vms(manifest):
+            for index in range(len(component.get("disks") or [])):
+                path = f"snapshots/vm/{component['name']}/disk-{index}"
+                if path not in artifacts:
+                    missing.append(path)
+        return missing
+
+    def _skip_rest(self, manifest: Optional[dict[str, Any]], from_level: int) -> None:
+        """Every check of the levels after a failed one: not run."""
+        for level in LEVELS[from_level:]:
+            for check in self._declared(manifest, level):
+                self._add(Check(level, check_name(check), SKIPPED, reason="not-run"))
+
+    def _declared(self, manifest: Optional[dict[str, Any]], level: str) -> list[dict[str, Any]]:
+        """A level's checks: the package's manifest, the current policy's application checks."""
+        if level == "application":
+            current = _level_checks(self.command.get("manifest"), level)
+            if current:
+                return current
+        if level == "infrastructure" and manifest is not None:
+            declared = _level_checks(manifest, level)
+            named = {c.get("target") for c in declared if c.get("type") == "vm-running"}
+            # Every VM is booted, declared or not.
+            declared += [
+                {"type": "vm-running", "target": c["name"]}
+                for c in self._vms(manifest)
+                if c["name"] not in named
+            ]
+            return declared
+        return _level_checks(manifest, level)
+
+    # --- restore and levels 2-4 ----------------------------------------
+
+    def _restore_and_check(
+        self,
+        reader: package.PackageReader,
+        revision: str,
+        index: dict[str, Any],
+        manifest: dict[str, Any],
+        t0: float,
+    ) -> None:
+        vms = self._vms(manifest)
+        jobs = [
+            (component, number)
+            for component in vms
+            for number in range(len(component.get("disks") or []))
+        ]
+        self._open(index, vms)
+        volumes: dict[tuple[str, int], str] = {}
+        try:
+            self._restore_disks(reader, revision, index, jobs, volumes)
+        except ChecksumMismatch as e:
+            self.artifacts.append({"path": e.path, "verdict": FAILED})
+            self._add(Check("package", "checksum", FAILED, failedArtifacts=1))
+            self.durations["package"] = time.monotonic() - t0
+            self._skip_rest(manifest, from_level=1)
+            return
+        self._add(Check("package", "checksum", PASSED, artifacts=len(self.artifacts)))
+        self.durations["package"] = self._verified_at - t0
+
+        t1 = time.monotonic()
+        network = self._network(manifest, vms)
+        boot = self._boot(manifest, vms, volumes, network)
+        self.durations["infrastructure"] = time.monotonic() - t1
+        self._guest_levels(manifest, vms, network, boot)
 
     # --- networks and security groups ----------------------------------
 
@@ -1046,55 +1165,7 @@ class Validation:
             "preserved": preserved,
         }
 
-    def _rules(
-        self,
-        group_id: str,
-        name: str,
-        rules: list[dict[str, Any]],
-        group_ids: dict[str, str],
-        cidr_map: dict[str, str],
-    ) -> dict[str, Any]:
-        """Recreate a group's rules; how faithfully, per §6.8a(1)."""
-        counts: dict[str, Any] = {"name": name, "faithful": 0, "degraded": 0, "dropped": 0}
-        for rule in rules:
-            args: dict[str, Any] = {
-                "direction": rule.get("direction") or "ingress",
-                "ethertype": rule.get("ethertype") or "IPv4",
-            }
-            protocol = rule.get("protocol") or "any"
-            if protocol != "any":
-                args["protocol"] = protocol
-            ports = str(rule.get("ports") or "")
-            if ports:
-                low, _, high = ports.partition("-")
-                args["port_range_min"] = int(low)
-                args["port_range_max"] = int(high or low)
-            fidelity = "faithful"
-            if rule.get("remoteRef"):
-                args["remote_group_id"] = group_ids[rule["remoteRef"]]
-            elif rule.get("remote"):
-                remote = rule["remote"]
-                if remote in cidr_map:
-                    args["remote_ip_prefix"] = cidr_map[remote]
-                else:
-                    args["remote_ip_prefix"] = remote
-                    if remote not in ("0.0.0.0/0", "::/0"):
-                        fidelity = "degraded"  # an unmapped literal range
-            try:
-                self.box.add_rule(group_id, **args)
-            except Exception as e:
-                logger.info("Group %s: a rule was dropped (%s)", name, type(e).__name__)
-                fidelity = "dropped"
-            counts[fidelity] += 1
-        return counts
-
     # --- the tenant ----------------------------------------------------
-
-    def _disk_gib(self, index: dict[str, Any], component: dict[str, Any], number: int) -> int:
-        entry = index["artifacts"][f"snapshots/vm/{component['name']}/disk-{number}"]
-        raw = int(entry.get("uncompressedSizeBytes") or entry.get("sizeBytes") or 0)
-        disk = component["disks"][number]
-        return max(int(disk.get("sizeGiB") or 0), math.ceil(raw / GIB), 1)
 
     def _open(self, index: dict[str, Any], vms: list[dict[str, Any]]) -> None:
         """The run's tenant, quotas for exactly this run, and its keypair."""
@@ -1129,15 +1200,6 @@ class Validation:
 
     # --- level 2: infrastructure ---------------------------------------
 
-    def _flavor(self, component: dict[str, Any]) -> tuple[str, int, int]:
-        override = (self.settings.flavor_overrides or {}).get(component["name"])
-        if override:
-            return self.box.flavor(override)
-        requirements = component.get("requirements") or {}
-        cpu = int(requirements.get("cpu") or 1)
-        ram_mib = int(math.ceil(float(requirements.get("memoryGiB") or 0.5) * 1024))
-        return self.box.smallest_flavor(cpu, ram_mib)
-
     def _boot(
         self,
         manifest: dict[str, Any],
@@ -1170,43 +1232,6 @@ class Validation:
             boot.update(self._wait_booted(servers))
             self._progress("restore", 60 + int(10 * len(boot) / total), itemsDone=len(boot), itemsTotal=total)
         return boot
-
-    def _wait_booted(self, servers: dict[str, str]) -> dict[str, tuple[Optional[str], Optional[str]]]:
-        """Each server to ACTIVE and what its console says: booted (PASSED),
-        broken (FAILED), or nothing conclusive (None, why)."""
-        timeout = self.settings.boot_timeout
-        started = time.monotonic()
-        active_at: dict[str, float] = {}
-        results: dict[str, tuple[Optional[str], Optional[str]]] = {}
-        while len(results) < len(servers):
-            self.check_abort()
-            now = time.monotonic()
-            for name, server_id in servers.items():
-                if name in results:
-                    continue
-                if name not in active_at:
-                    status = self.box.server_status(server_id)
-                    if status == "ERROR":
-                        results[name] = (FAILED, "server-error")
-                        continue
-                    if status != "ACTIVE":
-                        if now - started > timeout:
-                            results[name] = (FAILED, "not-active")
-                        continue
-                    active_at[name] = now
-                text = self.box.console(server_id)
-                state = boot_state(text)
-                if state == "booted":
-                    results[name] = (PASSED, None)
-                elif state == "failed":
-                    results[name] = (FAILED, "boot-failed")
-                elif not text.strip() and now - active_at[name] > min(timeout, SILENT_CONSOLE_SECONDS):
-                    results[name] = (None, "no-console-output")
-                elif now - started > timeout:
-                    results[name] = (None, "no-boot-marker")
-            if len(results) < len(servers):
-                self.sleep(POLL_SECONDS)
-        return results
 
     # --- in the guests: levels 2-4 through the probe --------------------
 
