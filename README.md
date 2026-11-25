@@ -221,9 +221,14 @@ operation fails only when the run itself breaks. The agent reports
   "executed": 6,
   "checks": [
     {"level": "package", "name": "checksum", "verdict": "passed"},
+    {"level": "package", "name": "manifest-schema", "verdict": "passed"},
     {"level": "infrastructure", "name": "vm-running db-1", "verdict": "passed", "modeAchieved": "preserve"},
+    {"level": "infrastructure", "name": "guest-access db-1", "verdict": "passed"},
+    {"level": "infrastructure", "name": "disks db-1", "verdict": "passed"},
+    {"level": "infrastructure", "name": "listening db-1:5432", "verdict": "passed"},
     {"level": "connectivity", "name": "tcp web-1 -> db-1:5432", "verdict": "passed"},
-    {"level": "connectivity", "name": "tcp db-1 -/-> web-1:22", "verdict": "inconclusive"}
+    {"level": "connectivity", "name": "tcp db-1 -/-> web-1:22", "verdict": "inconclusive"},
+    {"level": "connectivity", "name": "isolation db-1", "verdict": "passed"}
   ],
   "levels": [
     {"level": "package", "verdict": "passed", "durationSeconds": 212.4},
