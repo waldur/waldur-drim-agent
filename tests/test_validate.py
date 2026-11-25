@@ -722,6 +722,8 @@ def test_without_a_signing_key_validation_is_refused(setup):
 def test_the_newest_revision_is_validated_by_default_and_a_named_one_when_given(setup):
     make, s3, _, stored, _ = setup
     s3.objects["sys/1999-01-01T00-00-00Z/index.json"] = b"{}"
+    # A backup still being written: no index yet, so not a candidate.
+    s3.objects["sys/2999-01-01T00-00-00Z/snapshots/vm/db-1/disk-0"] = b"partial"
     agent, waldur = make()
     agent.poll()
     assert summary(waldur)["revision"] == stored["revision"]

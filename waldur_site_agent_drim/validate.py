@@ -583,11 +583,17 @@ class Validation:
         wanted = (self.command.get("parameters") or {}).get("revision")
         if wanted:
             return str(wanted)
-        revisions = reader.revisions()
-        if not revisions:
-            msg = "the store holds no package of this infosystem"
-            raise Precondition(msg)
-        return revisions[-1]
+        # The newest complete one: a revision being written has no index yet.
+        for revision in reversed(reader.revisions()):
+            try:
+                reader.read(revision, "index.json")
+            except Exception as e:
+                if _missing(e):
+                    continue
+                raise
+            return revision
+        msg = "the store holds no complete package of this infosystem"
+        raise Precondition(msg)
 
     # --- level 1: package ----------------------------------------------
 
