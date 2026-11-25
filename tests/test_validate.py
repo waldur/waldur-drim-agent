@@ -985,3 +985,16 @@ def test_a_port_the_source_left_unfiltered_keeps_port_security_with_an_open_grou
         ("ingress", "IPv4"), ("ingress", "IPv6"), ("egress", "IPv4"), ("egress", "IPv6"),
     }
     assert all(set(r) == {"direction", "ethertype"} for r in rules)
+
+
+def test_a_copy_of_another_revision_fails_its_identity(setup):
+    make, s3, boxes, stored, _ = setup
+    old = f"sys/{stored['revision']}/"
+    for key in [k for k in s3.objects if k.startswith(old)]:
+        s3.objects["sys/2027-01-01T00-00-00Z/" + key[len(old):]] = s3.objects[key]
+    agent, waldur = make(parameters={"revision": "2027-01-01T00-00-00Z", "indexChecksum": stored["indexChecksum"]})
+    agent.poll()
+    assert verdicts(waldur)["index-checksum"] == "passed"
+    assert verdicts(waldur)["index-identity"] == "failed"
+    assert summary(waldur)["verdict"] == "failed"
+    assert not [m for m in boxes[-1].made if boxes[-1].kinds[m] in ("volume", "server", "image")]

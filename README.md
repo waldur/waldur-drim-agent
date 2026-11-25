@@ -431,6 +431,7 @@ recovery:
   probe_flavor: m1.small
   boot_timeout: 600             # seconds a server has to boot
   gate_poll_interval: 15        # 10-30: how often a waiting run re-reads the command
+  verify_first: false           # true: read every disk in full before anything is made
   parallel_restores: 4          # default: parallel_disks
 ```
 
@@ -441,10 +442,16 @@ agent's OpenStack account needs a role in the target project (or use
 
 ### What a recovery does
 
-1. **Package.** `index.json` against `indexChecksum`, every small artifact's
-   size and SHA-256, every disk present. A mismatch fails the operation with
+1. **Package.** `index.json` against `indexChecksum` and its own
+   `infosystemId` and `revision` against the ones asked for (a byte-identical
+   copy of another revision keeps the checksum, not its name), every small
+   artifact's size and SHA-256, every disk present. With `verify_first`,
+   every disk is also streamed through its compressed and raw SHA-256 here,
+   reading the package twice. A mismatch fails the operation with
    `validation-failed` (the artifact in the event's detail) before anything
-   is made in the target.
+   is made in the target, and before anyone is asked to clear a gate.
+   Without `verify_first` a corrupt disk is caught while it restores, and
+   what was made is torn down.
 2. **Gates `before-transfer`.**
 3. **Transfer.** Each disk streams from the store into Glance, its SHA-256
    checked on the way (§8.1), then a volume is made from each, named
@@ -602,6 +609,11 @@ waldur_site_drim_agent offline reconcile -c drim-agent.yaml --infosystem <id>
 newest **complete** revision: one whose `index.json` exists, never one still
 being written. Exit code 2 means refused before anything was made (the
 reason is printed); 130 an aborted recovery.
+
+Offline, every disk is verified in full before anything is made, as with
+`verify_first` (`--no-verify-first` checks them while they restore instead,
+recorded as a warning in the report). A package refused before anything was
+made exits 2, like any refusal; a failure once resources exist exits 1.
 
 The recovery is the online one (see Recovery): the same package checks, the
 same order, the same teardown on failure or Ctrl-C unless `keep_on_failure`,

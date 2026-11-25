@@ -663,6 +663,9 @@ class Offline:
         reader = store.reader(infosystem)
         revision, index_bytes = pick_revision(store, reader, revision)
         index_sha = hashlib.sha256(index_bytes).hexdigest()
+        problem = package.identity_problem(json.loads(index_bytes), infosystem, revision)
+        if problem:
+            raise Refused(problem)
         self.say(f"{infosystem} {revision}: index.json sha256 {index_sha}")
         try:
             trust: Optional[dict[str, Any]] = anchor(
@@ -704,6 +707,7 @@ class Offline:
         trust_store: bool = False,
         waldur_is_unavailable: bool = False,
         operator: Optional[str] = None,
+        verify_first: bool = True,
     ) -> int:
         """Recover into a configured target; the exit code."""
         if not waldur_is_unavailable:
@@ -732,6 +736,9 @@ class Offline:
         reader = store.reader(infosystem)
         revision, index_bytes = pick_revision(store, reader, revision)
         index_sha = hashlib.sha256(index_bytes).hexdigest()
+        problem = package.identity_problem(json.loads(index_bytes), infosystem, revision)
+        if problem:
+            raise Refused(problem)
         trust = anchor(
             reader, infosystem, revision, index_sha, index_sha256,
             self.config.offline.trusted_report_keys, trust_store,
@@ -756,6 +763,8 @@ class Offline:
             msg = "--gates file needs --gates-file"
             raise Refused(msg)
         warnings = list(trust["warnings"])
+        if not verify_first:
+            warnings.append("the disks were not verified before the restore (--no-verify-first)")
         if gates_mode == "skip" and gate_list:
             warnings.append(f"{len(gate_list)} recovery gates were skipped (--gates skip)")
 
@@ -805,6 +814,7 @@ class Offline:
             settings.parallel_restores or self.config.parallel_disks,
             **({"sleep": self.sleep} if self.sleep else {}),
             clock=self.clock,
+            verify_first=verify_first,
         )
         started_at, t0 = now(), time.monotonic()
         outcome, reason, recovered = "completed", None, None
@@ -867,6 +877,9 @@ class Offline:
         self.say(f"Recovery {run}: {outcome}" + (f" ({reason})" if reason else ""))
         for warning in warnings:
             self.say(f"WARNING: {warning}")
+        if outcome == "failed" and recovery.clone_started is None:
+            # Caught before anything was made: refused, as a bad anchor is.
+            return EXIT_REFUSED
         return {"completed": EXIT_OK, "aborted": EXIT_ABORTED}.get(outcome, EXIT_FAILED)
 
     def _ask_name(self, prompt: str) -> str:
@@ -975,6 +988,7 @@ def main(args: Any, config: config_module.AgentConfig) -> int:
                 args.trust_store,
                 args.yes_waldur_is_unavailable,
                 args.operator,
+                not args.no_verify_first,
             )
         if args.offline == "reconcile":
             tool.reconcile(args.store, args.infosystem)
@@ -1014,5 +1028,10 @@ def add_parser(commands: Any) -> None:
     recovering.add_argument("--gates-file", help="the YAML of gate decisions, for --gates file")
     recovering.add_argument("--operator", help="who runs the recovery (asked when omitted)")
     recovering.add_argument("--yes-waldur-is-unavailable", action="store_true", help="confirm Waldur is down")
+    recovering.add_argument(
+        "--no-verify-first",
+        action="store_true",
+        help="check disks while they restore instead of in full beforehand (recorded as a warning)",
+    )
     reconcile = sub.add_parser("reconcile", help="the offline recoveries in the store, for Waldur to import")
     common(reconcile)

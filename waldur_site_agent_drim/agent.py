@@ -175,6 +175,7 @@ class Agent:
             settings.parallel_restores or self.config.parallel_disks,
             sleep=self.sleep,
             clock=self.clock,
+            verify_first=settings.verify_first,
         )
 
     def cleanup(self, operation: str) -> dict[str, list[str]]:

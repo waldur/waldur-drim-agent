@@ -258,14 +258,53 @@ def test_a_wrong_index_sha_is_refused_before_anything(lab):
     assert not [k for k in s3.objects if "/recoveries/" in k]
 
 
-def test_a_tampered_artifact_is_refused_before_anything_is_made(lab):
+def test_a_tampered_disk_is_refused_before_anything_is_created(lab):
     make, s3, boxes, _, _, stored = lab
-    key = f"sys/{stored['revision']}/snapshots/vm/db-1/disk-0.meta.json"
-    s3.objects[key] = s3.objects[key].replace(b"data", b"DATA") + b" "
-    assert recover(make(), stored, gates_mode="skip") == offline.EXIT_FAILED
+    key = f"sys/{stored['revision']}/snapshots/vm/db-1/disk-1"
+    s3.objects[key] = s3.objects[key][:-9] + b"corrupted"
+    # Verified in full before the first gate, and before anything is made.
+    assert recover(make(["bob", "carol"]), stored) == offline.EXIT_REFUSED
     assert boxes[0].made == []
     report, _ = report_of(s3, stored)
     assert report["outcome"] == "failed" and report["reason"] == "validation-failed"
+    assert {g["decision"] for g in report["gates"]} == {"not-reached"}
+
+
+def test_without_verify_first_a_tampered_disk_is_caught_while_restoring_and_torn_down(lab):
+    make, s3, boxes, _, _, stored = lab
+    key = f"sys/{stored['revision']}/snapshots/vm/db-1/disk-1"
+    s3.objects[key] = s3.objects[key][:-9] + b"corrupted"
+    assert recover(make(), stored, gates_mode="skip", verify_first=False) == offline.EXIT_FAILED
+    box = boxes[0]
+    assert box.made and sorted(box.deleted) == sorted(box.made)
+    report, _ = report_of(s3, stored)
+    assert any("--no-verify-first" in w for w in report["warnings"])
+
+
+def test_a_tampered_small_artifact_is_refused_before_anything_is_made(lab):
+    make, s3, boxes, _, _, stored = lab
+    key = f"sys/{stored['revision']}/snapshots/vm/db-1/disk-0.meta.json"
+    s3.objects[key] = s3.objects[key] + b" "
+    assert recover(make(), stored, gates_mode="skip") == offline.EXIT_REFUSED
+    assert boxes[0].made == []
+
+
+def copy_revision(s3, stored, revision="2027-01-01T00-00-00Z"):
+    old = f"sys/{stored['revision']}/"
+    for key in [k for k in s3.objects if k.startswith(old)]:
+        s3.objects[f"sys/{revision}/" + key[len(old):]] = s3.objects[key]
+    return revision
+
+
+def test_a_byte_identical_copy_under_another_revision_is_refused(lab):
+    make, s3, boxes, _, _, stored = lab
+    revision = copy_revision(s3, stored)
+    # The copy's index has the same SHA-256, but names its own revision.
+    with pytest.raises(offline.Refused):
+        recover(make(), stored, revision=revision, gates_mode="skip")
+    assert boxes == []
+    with pytest.raises(offline.Refused):
+        make().verify(None, "sys", revision, index_sha256=stored["indexChecksum"])
 
 
 def test_a_tampered_manifest_is_refused_before_anything(lab):

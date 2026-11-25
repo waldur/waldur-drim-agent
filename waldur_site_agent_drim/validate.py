@@ -980,9 +980,14 @@ class Validation(Restore):
             match = expected.lower() == index_sha
             ok = ok and match
             self._add(Check("package", "index-checksum", PASSED if match else FAILED))
+        bad = []
+        if package.identity_problem(index, self.command["infosystemId"], revision):
+            # A copy of another revision or system: nothing is restored from it.
+            self._add(Check("package", "index-identity", FAILED))
+            bad.append("index.json")
+            index = {}
         artifacts = index.get("artifacts") or {}
         small = {p: e for p, e in artifacts.items() if e.get("compression", "none") == "none"}
-        bad = []
         named = [p for p in artifacts if package.is_artifact_path(p)]
         if len(named) != len(artifacts):
             # An index naming a path outside the package is not read from.

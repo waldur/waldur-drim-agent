@@ -70,6 +70,7 @@ from waldur_site_agent_drim.validate import (
     ssh_keypair,
     tcp_script,
     teardown,
+    verified,
 )
 
 logger = logging.getLogger(__name__)
@@ -282,9 +283,11 @@ class Recovery(Restore):
         parallel_restores: int = 4,
         sleep: Callable[[float], None] = time.sleep,
         clock: Optional[Callable[[], float]] = None,
+        verify_first: bool = False,
     ) -> None:
         """Prepare a recovery of ``command`` into ``box`` (a ``RecoveryTarget``)."""
         self.read_command = read_command
+        self.verify_first = verify_first
         super().__init__(
             command,
             box,
@@ -360,6 +363,12 @@ class Recovery(Restore):
         reader = package.PackageReader(self.s3, store["bucket"], self.command["infosystemId"])
         revision = self._revision(reader)
         index, manifest = self._verify_package(reader, revision)
+        if self.verify_first:
+            # Every disk checked in full before anything is made (and before
+            # anyone is asked to clear a gate), at the cost of reading the
+            # package twice; without it disks are checked while they stream
+            # and a mismatch tears down what was made.
+            self._verify_disks(reader, revision, index)
         vms = self._vms(manifest)
         if not vms:
             msg = "the package holds no VM to recover"
@@ -493,6 +502,9 @@ class Recovery(Restore):
         if expected and expected.lower() != hashlib.sha256(index_bytes).hexdigest():
             raise RecoveryFailed("validation-failed", "index.json does not match its checksum", artifact="index.json")
         index = json.loads(index_bytes)
+        problem = package.identity_problem(index, self.command["infosystemId"], revision)
+        if problem:
+            raise RecoveryFailed("validation-failed", problem, artifact="index.json")
         artifacts = index.get("artifacts") or {}
         if not all(package.is_artifact_path(p) for p in artifacts):
             raise RecoveryFailed("validation-failed", "the index names a path outside the package", artifact="index.json")
@@ -527,6 +539,31 @@ class Recovery(Restore):
                 if path not in artifacts:
                     raise RecoveryFailed("validation-failed", f"{path} is missing", artifact=path)
         return index, manifest
+
+    def _verify_disks(self, reader: package.PackageReader, revision: str, index: dict[str, Any]) -> None:
+        """Stream every disk artifact through its compressed and raw SHA-256."""
+        disks = sorted(
+            (p, e) for p, e in (index.get("artifacts") or {}).items() if e.get("compression", "none") != "none"
+        )
+        for number, (path, entry) in enumerate(disks):
+            self.check_abort()
+            total = int(entry.get("uncompressedSizeBytes") or entry.get("sizeBytes") or 0)
+            state = {"at": time.monotonic()}
+
+            def on_chunk(done: int, path: str = path, total: int = total, state: dict = state) -> None:
+                if time.monotonic() - state["at"] >= 10:  # noqa: PLR2004
+                    state["at"] = time.monotonic()
+                    self.check_abort()
+                    self._progress("verify", 3, artifact=path, step="reading", bytesDone=done,
+                                   bytesTotal=total, itemsDone=number, itemsTotal=len(disks))
+
+            self._progress("verify", 3, artifact=path, step="reading", bytesDone=0, bytesTotal=total,
+                           itemsDone=number, itemsTotal=len(disks))
+            try:
+                for _ in verified(reader.chunks(revision, path), path, entry, on_chunk):
+                    pass
+            except ChecksumMismatch as e:
+                raise RecoveryFailed("validation-failed", f"{path} does not match the index", artifact=path) from e
 
     # --- networks and security groups ----------------------------------
 

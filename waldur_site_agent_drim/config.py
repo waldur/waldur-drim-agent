@@ -156,6 +156,10 @@ class RecoveryConfig(BaseModel):
     boot_timeout: int = Field(default=600, ge=30)
     # Login names the probe tries on a component a gate is checked from.
     ssh_users: list[str] = ["rocky", "cloud-user", "almalinux", "centos", "ubuntu", "debian", "fedora"]
+    # Check every disk in full before anything is made (the package is read
+    # twice). Without it disks are checked while they restore, and a
+    # mismatch tears down what was made.
+    verify_first: bool = False
     # How often a recovery waiting at a gate re-reads its command.
     gate_poll_interval: int = Field(default=15, ge=10, le=30)
     # Disks restored at a time; defaults to ``parallel_disks``.

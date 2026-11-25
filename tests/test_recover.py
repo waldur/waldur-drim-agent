@@ -619,3 +619,41 @@ def test_waldur_down_while_waiting_at_a_gate_does_not_fail_the_recovery(setup):
     assert state["failed"] == 3
     assert names(waldur)[-1] == "completed"
     assert recovered(boxes[0])
+
+
+def test_a_copy_of_another_revision_is_refused(setup):
+    make, boxes, _, stored = setup
+    agent, waldur = make(gates=[])
+    s3 = agent.s3_factory()
+    old = f"sys/{stored['revision']}/"
+    for key in [k for k in s3.objects if k.startswith(old)]:
+        s3.objects["sys/2027-01-01T00-00-00Z/" + key[len(old):]] = s3.objects[key]
+    waldur._command["parameters"]["revision"] = "2027-01-01T00-00-00Z"  # same indexChecksum
+    agent.poll()
+    assert waldur.events[-1]["reasonCode"] == "validation-failed"
+    assert waldur.events[-1]["detail"] == {"artifact": "index.json"}
+    assert boxes[-1].made == []
+
+
+def test_verify_first_checks_every_disk_before_anything_is_made(setup):
+    make, boxes, config, stored = setup
+    agent, waldur = make()
+    s3 = agent.s3_factory()
+    key = f"sys/{stored['revision']}/snapshots/vm/db-1/disk-1"
+    original = s3.objects[key]
+    s3.objects[key] = original[:-9] + b"corrupted"
+    try:
+        config.recovery.verify_first = True
+        agent.poll()
+    finally:
+        config.recovery.verify_first = False
+    assert waldur.events[-1]["reasonCode"] == "validation-failed"
+    assert waldur.events[-1]["detail"] == {"artifact": "snapshots/vm/db-1/disk-1"}
+    assert "state-changed" not in names(waldur)  # nobody was asked to clear a gate
+    assert boxes[-1].made == []
+    # Without it, the restore catches the disk and tears down.
+    agent, waldur = make(gates=[])
+    agent.poll()
+    s3.objects[key] = original
+    assert waldur.events[-1]["reasonCode"] == "validation-failed"
+    assert boxes[-1].made and sorted(boxes[-1].deleted) == sorted(boxes[-1].made)

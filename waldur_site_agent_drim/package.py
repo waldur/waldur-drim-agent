@@ -267,6 +267,19 @@ class PackageWriter:
 READ_BYTES = 4 * 1024 * 1024
 
 
+def identity_problem(index: Any, infosystem_id: str, revision: str) -> Optional[str]:
+    """Why an index is not the one of ``infosystem_id`` at ``revision``, if
+    it is not: a byte-identical copy of another revision, or of another
+    system's package, keeps its checksum but not its own name."""
+    if not isinstance(index, dict):
+        return "index.json is not an object"
+    if index.get("infosystemId") != infosystem_id:
+        return f"index.json is of infosystem {index.get('infosystemId')!r}, not {infosystem_id!r}"
+    if index.get("revision") != revision:
+        return f"index.json is of revision {index.get('revision')!r}, not {revision!r}"
+    return None
+
+
 def list_names(client: Any, bucket: str, prefix: str) -> list[str]:
     """The "directories" directly under ``prefix``."""
     found: list[str] = []
