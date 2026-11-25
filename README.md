@@ -238,7 +238,11 @@ Four levels run in order, each timed, each made of checks that can fail:
    the VM they name (`from`, `runOn`) or from the probe.
 
 The in-guest checks run from one probe VM (`probe_image`, which needs
-python3, ssh and cloud-init). It sits in a group that every restored port
+python3, ssh and cloud-init). Give the image by id where you can. A name is
+accepted only when exactly one image has it, and either way the image must
+be active and public or owned by the project the run works in; a shared or
+community image, or a second image under the same name, is refused
+(`precondition-failed`). The same rule holds for a recovery's probe. It sits in a group that every restored port
 admits, holds the run's private key in its user-data, and reports results on
 its serial console. The key opens only this run's guests and dies with them.
 Teardown runs on every exit path, including a failed check and an abort

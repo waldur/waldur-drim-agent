@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 import time
 from collections.abc import Iterable
 from typing import Any, Callable, Optional
@@ -31,6 +32,7 @@ VOLUME_TIMEOUT = 60 * 60
 DELETE_TIMEOUT = 10 * 60
 BUSY_VOLUME = ("in-use", "attaching", "detaching", "reserved", "creating", "downloading")
 # In the order teardown deletes them.
+UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 KINDS = ("servers", "ports", "volumes", "images", "groups", "routers", "networks", "keypairs", "projects")
 
 
@@ -192,8 +194,33 @@ class Sandbox:
         return best.id, int(best.vcpus), int(best.ram)
 
     def image_id(self, name_or_id: str) -> str:
-        """An image by name or id."""
-        return self.conn.image.find_image(name_or_id, ignore_missing=False).id
+        """An active image by id, or by a name exactly one image has.
+
+        The image must be public or owned by this project: an image someone
+        else shared, or a second image under the same name, is refused
+        rather than booted with the run's key in its user-data.
+        """
+        image = None
+        if UUID.match(name_or_id):
+            image = self.conn.image.find_image(name_or_id, ignore_missing=True)
+            if image is not None and image.id != name_or_id:
+                image = None
+        if image is None:
+            matches = [i for i in self.conn.image.images(name=name_or_id) if i.name == name_or_id]
+            if len(matches) > 1:
+                msg = f"{len(matches)} images are named {name_or_id!r}; name it by id"
+                raise LookupError(msg)
+            if not matches:
+                msg = f"no image {name_or_id!r}"
+                raise LookupError(msg)
+            image = matches[0]
+        if image.visibility != "public" and image.owner != self.project_id:
+            msg = f"the image {name_or_id!r} is neither public nor owned by the project"
+            raise LookupError(msg)
+        if image.status != "active":
+            msg = f"the image {name_or_id!r} is {image.status}"
+            raise LookupError(msg)
+        return image.id
 
     # --- network -------------------------------------------------------
 
