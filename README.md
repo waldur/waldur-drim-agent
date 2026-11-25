@@ -56,6 +56,23 @@ stores:
 schema_path: /opt/drim-spec/schema/drim-v1beta1.json
 ```
 
+`waldur_api_token` is the token of the agent's own Waldur account. What the
+agent may do comes from that account's role on each infosystem: it claims
+and reports only the operations of infosystems where it holds the
+**DR service** role (`INFOSYSTEM.DR_SERVICE`, permission
+`INFOSYSTEM.EXECUTE_DR_OPERATION`). Prefer a personal access token (`w_…`,
+sent as a bearer token) bound to the infosystems it serves and limited to
+that permission:
+
+- as staff, `POST /api/personal-access-tokens/agent_user/` with the
+  DR-service template creates a service account, gives it the role on the
+  infosystem and returns a bound token; or
+- add an existing user to the infosystem's team with the DR service role
+  (Infosystem → Edit → Team) and let them create a personal access token
+  bound to that infosystem.
+
+A user's API token works too, with all of that user's rights.
+
 Waldur never hands out store credentials, so they live here. The OpenStack
 credentials come from `clouds.yaml` and must be able to snapshot the
 infosystem's volumes and, for `quiesced`, stop and start its servers.

@@ -463,3 +463,8 @@ def test_a_refused_event_is_not_retried(monkeypatch):
     with pytest.raises(httpx.HTTPStatusError):
         api.post_event(TASK, {"seq": 0, "event": "accepted"})
     assert len(calls) == 1
+
+
+def test_a_personal_access_token_is_sent_as_bearer():
+    assert api_module.authorization("w_1767225600_abc") == "Bearer w_1767225600_abc"
+    assert api_module.authorization("0123456789abcdef") == "Token 0123456789abcdef"

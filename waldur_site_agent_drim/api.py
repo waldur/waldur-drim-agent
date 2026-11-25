@@ -16,6 +16,16 @@ POST_ATTEMPTS = 6
 PROTOCOL_VERSION = "1.0"
 
 
+def authorization(token: str) -> str:
+    """The Authorization header for a Waldur token.
+
+    A personal access token (``w_…``, which can be limited to one infosystem
+    and to the DR-service permissions) is a bearer token; a user's API token
+    is sent as ``Token``.
+    """
+    return f"Bearer {token}" if token.startswith("w_") else f"Token {token}"
+
+
 class WaldurDR:
     """Fetching operations, reading commands and posting events."""
 
@@ -23,7 +33,7 @@ class WaldurDR:
         """Connect to Waldur's API with a user token."""
         self.client = httpx.Client(
             base_url=api_url.rstrip("/") + "/",
-            headers={"Authorization": f"Token {token}"},
+            headers={"Authorization": authorization(token)},
             verify=verify,
             timeout=60,
         )
