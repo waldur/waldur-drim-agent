@@ -56,7 +56,7 @@ stores:
     access_key: <key id>
     secret_key: <secret>
 # optional: the DRIM JSON schema, shipped in each package's representation-info;
-# it must define spec.recovery (see Recovery → Schema)
+# it must define spec.gates (see Recovery → Schema)
 schema_path: /opt/drim-spec/schema/drim-v1beta1.json
 ```
 
@@ -214,8 +214,11 @@ Four levels run in order, each timed, each made of checks that can fail:
    import has no integrity check of its own.
 2. **infrastructure**: a volume per disk; per VM a server booted from its
    root volume with the data volumes in disk order, on the smallest flavor
-   that meets `requirements` (or `flavor_overrides`), level by level in
-   `bootOrder`, with the run's keypair. Per VM:
+   that meets `requirements` (or `flavor_overrides`), level by level of the
+   `depends-on` graph with `bootOrder` breaking ties (§6.4; a cycle is
+   refused), stopping at the validation's `before-level` and
+   `before-applications` gates as a recovery does (see Recovery → Gates),
+   with the run's keypair. Per VM:
    - `vm-running`: ACTIVE and booted, which means a console marker (a
      `login:` prompt, cloud-init's "finished", systemd's multi-user target)
      or SSH reachable. A kernel panic or emergency shell fails it.
@@ -301,7 +304,17 @@ addresses, ids or hosts. `cloneSeconds` runs from the first resource made to
 the end of teardown. Level times are wall-clock. The package level includes
 streaming the disks into Glance, and the probes serve the connectivity and
 application levels at once, so each of those levels is charged the probe
-runs it took part in.
+runs it took part in. Time spent waiting at gates is left out of the level
+times.
+
+The command's `validate` gates (`spec.gates` with `operation: validate`)
+stop the run as a recovery's stop a recovery (see Recovery → Gates):
+`before-transfer` after the package's small artifacts checked out and
+before the tenant is made, `after-restore`, `before-level`,
+`before-applications`, `before-checks` before the probe runs the in-guest
+checks, and `before-teardown` with the clone still running, for people to
+inspect it. The tenant is deleted on every way out, a gate that timed out or
+an abort at a gate included.
 
 ```yaml
 validation:
@@ -408,7 +421,7 @@ target and hands the system over, running (DRIM §8.3 `recovery` launch
 mode). The command names the revision (`parameters.revision`, with its
 `indexChecksum`) and the profile (`parameters.profile`, the profile's DRIM
 name). The package's own `manifest.yaml` says what to restore; the command's
-manifest adds the profiles and the gates (`spec.recovery.gates`) as the DR
+manifest adds the profiles and the gates (`spec.gates`, see Gates) as the DR
 policy had them when the recovery was requested.
 
 ### Recovery configuration
@@ -481,8 +494,15 @@ agent's OpenStack account needs a role in the target project (or use
    the recovery with `precondition-failed`, the dependent component in the
    detail, and the dependent is never created (§6.4). `check: none` is
    logged and not waited for; a `script` gate is refused up front.
-7. **Gates `before-applications` fall between two boot phases** (§9.6),
-   decided by each component's `role` (`web`, `application`, `database`,
+7. **Gates `before-level` and `before-applications` stop the boot.** A
+   `before-level` gate with `level: n` stops once every component of levels
+   1 … n−1 has booted and passed its startup gates, before any level-n
+   component is created. Level 1 is the components that depend on nothing,
+   level n those whose deepest `depends-on` chain is n−1 long. A gate whose
+   level the manifest does not have stops after the last level, before the
+   `before-checks` gates, and the agent logs (and records in the summary)
+   that it did. The `before-applications` gates fall between two boot
+   phases (§9.6), decided by each component's `role` (`web`, `application`, `database`,
    `storage`, `access`, `infrastructure`, `other`):
    1. first every component that is not `web` or `application` and whose
       dependency closure (everything it depends on, transitively) holds
@@ -502,8 +522,21 @@ agent's OpenStack account needs a role in the target project (or use
    report) records "manifest has no component roles; before-applications
    gates opened after every component booted". The agent does not run the
    application checks of a recovery: the `before-applications` gate is
-   where people run or confirm them. Then the `before-handover` gates.
-8. **Hand-over.** The probe, its ports, the admit/control groups (taken off
+   where people run or confirm them.
+
+   Where a `before-level` gate and the `before-applications` gates fall
+   between the same two components, the `before-level` gate waits first.
+   A `before-level` gate also orders the boot: every component below its
+   level boots before any at or above it, phases included. Where that
+   would boot a component the applications do not need after an
+   application component, the `before-applications` gates cannot stop where
+   §9.6 puts them, and the recovery is refused before anything is made
+   (`precondition-failed`, `unsupported-operation`, the gate in the
+   detail).
+8. **Gates `before-checks`, then `before-handover`.** The agent runs no
+   application checks in a recovery, so the two follow each other once
+   everything is up (and after any gate that stops after the last level).
+9. **Hand-over.** The probe, its ports, the admit/control groups (taken off
    the recovered ports first), the run's key and the images are deleted.
    The recovered servers, volumes, ports, networks, router and security
    groups stay, running, and keep their `drim-recovery <operation>`
@@ -541,7 +574,42 @@ from any more, and lists those still in use (exit 1 while any is left).
 
 ### Gates
 
-At each position, each gate of `spec.recovery.gates` there, in order:
+The manifest's `spec.gates` lists the gates of every operation (§9.6):
+
+```yaml
+spec:
+  gates:
+    - {id: 3f2a…, operation: recover, position: before-transfer, kind: approval,
+       title: Cross-border release, approvalsRequired: 2, timeoutSeconds: 86400}
+    - {id: 9c1d…, operation: recover, position: before-level, level: 2, kind: secret,
+       title: Unseal the vault, secrets: [vault-unseal], confirmationsRequired: 3}
+    - {id: 41aa…, operation: validate, position: before-teardown, kind: manual,
+       title: Inspect the clone, timeoutSeconds: 3600}
+```
+
+An operation reads only its own gates. The earlier form, `spec.recovery.gates`
+without `operation`, is read as `recover` gates when `spec.gates` is absent.
+The positions:
+
+| Position | `recover` | `validate` | Stops |
+|---|---|---|---|
+| `before-transfer` | ✓ | ✓ | before the disks are moved (in a validation, before the tenant is made) |
+| `after-restore` | ✓ | ✓ | volumes made, nothing booted |
+| `before-level` + `level` (≥ 2) | ✓ | ✓ | before boot level `level` |
+| `before-applications` | ✓ | ✓ | between the infrastructure and the applications |
+| `before-checks` | ✓ | ✓ | everything booted; in a validation before the in-guest checks |
+| `before-handover` | ✓ | — | before the recovery hands over |
+| `before-teardown` | — | ✓ | before the validation's tenant is deleted |
+
+A gate of the operation at a position it does not have (or `failback`'s
+`before-freeze`, `before-switchover`, `before-decommission`) refuses the
+operation before anything is made: `failed`, `precondition-failed`, cause
+`unsupported-operation`, the gate in the detail. A malformed gate (no id, a
+`before-level` without an integer `level` of 2 or more) is `schema-invalid`.
+This agent does not implement `failback`: a `failback` command fails the same
+way, `unsupported-operation`.
+
+At each position, each of the operation's gates there, in list order:
 
 1. the agent posts `state-changed` `{state: WAITING_INPUT, instructionsRef:
    manifest:gates/<id>}`; Waldur opens the gate and people approve, confirm
@@ -555,7 +623,10 @@ At each position, each gate of `spec.recovery.gates` there, in order:
    - `parameters.abortRequested`: it tears down and posts `aborted`.
 
 If Waldur shows neither for `timeoutSeconds` plus ten minutes, the agent
-fails the recovery itself with `input-timeout`. A secret gate is just
+fails the operation itself with `input-timeout`. A validation waits the
+same way (`validation.gate_poll_interval`), and deletes its tenant on every
+way out: cleared, timed out or aborted at a gate. A validation's level
+durations leave out the time spent waiting at gates; `cloneSeconds` does not. A secret gate is just
 another wait: custodians act on the target and confirm in Waldur; no secret
 value passes through the agent or Waldur.
 
@@ -589,12 +660,12 @@ in the target project, and reported failed.
 
 ### Schema
 
-Packages backed up from a policy with gates carry `spec.recovery` in their
-manifest, and each package ships the schema at `schema_path`. Point
-`schema_path` at a DRIM v1beta1 schema that defines `spec.recovery`
-(`$defs.recovery` and `$defs.recoveryGate`, as in the current drim-spec
-draft): with an older one, `spec` refuses the extra property and a
-validation's `manifest-schema` check of such a package fails.
+Packages backed up from a policy with gates carry `spec.gates` (older ones
+`spec.recovery`) in their manifest, and each package ships the schema at
+`schema_path`. Point `schema_path` at the current DRIM v1beta1 schema, which
+defines `spec.gates` (`$defs.gate`): with an older one, `spec` refuses the
+extra property and a validation's `manifest-schema` check of such a package
+fails.
 
 ## Break-glass recovery without Waldur
 
@@ -664,8 +735,8 @@ made exits 2, like any refusal; a failure once resources exist exits 1.
 The recovery is the online one (see Recovery): the same package checks, the
 same order, the same teardown on failure or Ctrl-C unless `keep_on_failure`,
 the same project and store rules. Only the controller differs: the command
-is built from the package's own `manifest.yaml` (its `spec.recovery.gates`,
-`spec.profiles` and runbook, as Waldur froze them at backup), checked
+is built from the package's own `manifest.yaml` (its recover gates, from
+`spec.gates` or the earlier `spec.recovery.gates`, `spec.profiles` and runbook, as Waldur froze them at backup), checked
 against the anchored index before use, and the configured store and target.
 
 ### The trust anchor
@@ -699,7 +770,8 @@ the store's own signed reports serve.
 
 ### Gates offline
 
-The package's gates still stop the recovery at their positions:
+The package's recover gates still stop the recovery at their positions,
+`before-level` ones included (shown as `before-level <n>`):
 
 - **`interactive`** (default): each gate prints its title, kind, position
   and its runbook section, and asks for names. An approval gate needs that

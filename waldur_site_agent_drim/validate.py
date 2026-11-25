@@ -29,6 +29,14 @@ fail:
 The in-guest checks run from one probe VM that holds the run's private key in
 its user-data and reports ``DRIM-CHECK`` lines on its serial console; the
 key dies with the project. Events carry verdicts only.
+
+The command's ``validate`` gates (§9.6) stop the run as they stop a recovery
+(see ``gates``): ``before-transfer`` once the package's small artifacts
+checked out and before anything is made, ``after-restore`` once the volumes
+are made, ``before-level`` and ``before-applications`` while the servers
+boot, ``before-checks`` once everything is up and before the in-guest
+checks, and ``before-teardown`` before the clone is deleted. The clone is
+deleted on every way out, a timed-out or aborted gate included.
 """
 
 from __future__ import annotations
@@ -56,6 +64,7 @@ from waldur_site_agent_drim import package, sandbox
 from waldur_site_agent_drim import failures
 from waldur_site_agent_drim.backup import Aborted, Precondition
 from waldur_site_agent_drim.failures import ValidationFailed
+from waldur_site_agent_drim.gates import BootPlan, Ended, GateWaiter, operation_gates, plan_boot
 from waldur_site_agent_drim.signing import ALGORITHM, Signer
 
 logger = logging.getLogger(__name__)
@@ -897,8 +906,10 @@ class Restore:
         return results
 
 
-class Validation(Restore):
+class Validation(Restore, GateWaiter):
     """One validation run."""
+
+    noun = "validation"
 
     def __init__(  # noqa: PLR0913
         self,
@@ -913,9 +924,21 @@ class Validation(Restore):
         parallel_restores: int = 4,
         sleep: Callable[[float], None] = time.sleep,
         schema_path: Optional[str] = None,
+        read_command: Optional[Callable[[], dict[str, Any]]] = None,
+        clock: Optional[Callable[[], float]] = None,
     ) -> None:
-        """Prepare a run of ``command`` in ``box`` (a ``Sandbox``)."""
+        """Prepare a run of ``command`` in ``box`` (a ``Sandbox``). A run
+        with gates re-reads its command with ``read_command``."""
         super().__init__(command, box, s3, emit, abort_requested, settings, parallel_restores, sleep)
+        # Refused here, before anything is made, when a gate cannot be honoured.
+        self.gates = operation_gates(command.get("manifest"), "validate")
+        if self.gates and read_command is None:
+            msg = "this validation has gates and no way to read their state"
+            raise Precondition(msg, "unsupported-operation", gate=self.gates[0]["id"])
+        self.read_command = read_command or (lambda: {"gates": [], "parameters": {}})
+        self.clock = clock or time.monotonic
+        # Seconds spent waiting for people, kept out of the level durations.
+        self.waited = 0.0
         self.producer_version = producer_version
         self.signer = signer
         self.schema_path = schema_path
@@ -960,13 +983,19 @@ class Validation(Restore):
         torn_down = True
         clone_seconds = 0.0
         t0 = time.monotonic()
+        ended = False
         try:
             manifest = self._package_level(reader, revision, index, index_sha, expected)
             if manifest is not None:
                 self._restore_and_check(reader, revision, index, manifest, t0)
+        except Ended:
+            # Waldur has failed the operation: tear down without a word.
+            ended = True
+            raise
         finally:
             if any(self.created.values()):
-                self._progress("cleanup", 97)
+                if not ended:
+                    self._progress("cleanup", 97)
                 torn_down = teardown(self.box, self.created)
                 if self.clone_started is not None:
                     clone_seconds = time.monotonic() - self.clone_started
@@ -1124,6 +1153,11 @@ class Validation(Restore):
             for component in vms
             for number in range(len(component.get("disks") or []))
         ]
+        # Where the boot stops; refused here when it cannot stop where a gate is.
+        plan = plan_boot(manifest, vms, self.gates)
+        for warning in plan.warnings:
+            logger.warning("Validation %s: %s", self.operation, warning)
+        self._timed_wait("before-transfer")
         self._open(index, vms)
         volumes: dict[tuple[str, int], str] = {}
         try:
@@ -1131,17 +1165,31 @@ class Validation(Restore):
         except ChecksumMismatch as e:
             self.artifacts.append({"path": e.path, "verdict": FAILED})
             self._add(Check("package", "checksum", FAILED, failedArtifacts=1))
-            self.durations["package"] = time.monotonic() - t0
+            self.durations["package"] = time.monotonic() - t0 - self.waited
             self._skip_rest(manifest, from_level=1)
             return
         self._add(Check("package", "checksum", PASSED, artifacts=len(self.artifacts)))
-        self.durations["package"] = self._verified_at - t0
+        self.durations["package"] = self._verified_at - t0 - self.waited
 
-        t1 = time.monotonic()
+        self._timed_wait("after-restore")
+        t1, waited = time.monotonic(), self.waited
         network = self._network(manifest, vms)
-        boot = self._boot(manifest, vms, volumes, network)
-        self.durations["infrastructure"] = time.monotonic() - t1
+        boot = self._boot(manifest, vms, plan, volumes, network)
+        self.durations["infrastructure"] = time.monotonic() - t1 - (self.waited - waited)
+        self._timed_wait("before-checks")
         self._guest_levels(manifest, vms, network, boot)
+        self._timed_wait("before-teardown")
+
+    def _timed_wait(self, position: str) -> None:
+        self._timed_gates([g for g in self.gates if g["position"] == position])
+
+    def _timed_gates(self, gates: list[dict[str, Any]]) -> None:
+        """Wait at ``gates``, counting the time apart from the levels'."""
+        t0 = time.monotonic()
+        try:
+            self._wait_gates(gates)
+        finally:
+            self.waited += time.monotonic() - t0
 
     # --- networks and security groups ----------------------------------
 
@@ -1294,22 +1342,25 @@ class Validation(Restore):
         self,
         manifest: dict[str, Any],
         vms: list[dict[str, Any]],
+        plan: BootPlan,
         volumes: dict[tuple[str, int], str],
         network: dict[str, Any],
     ) -> dict[str, tuple[Optional[str], Optional[str]]]:
-        """Boot the VMs level by level; per VM what its console says."""
+        """Boot the VMs level by level of the ``depends-on`` graph
+        (``bootOrder`` breaks ties), stopping at the gates the plan puts
+        between them; per VM what its console says."""
         for check in self._declared(manifest, "infrastructure"):
             if check.get("type") not in ("vm-running", "guest-agent"):
                 self._add(Check("infrastructure", check_name(check), SKIPPED, reason="unsupported"))
-        order = sorted({int((c.get("restore") or {}).get("bootOrder") or 0) for c in vms})
+        components = {c["name"]: c for c in vms}
         boot: dict[str, tuple[Optional[str], Optional[str]]] = {}
         total = len(vms) or 1
-        for level in order:
+        for number, batch in enumerate(plan.batches):
+            self._timed_gates(plan.stops.get(number, []))
             self.check_abort()
-            batch = [c for c in vms if int((c.get("restore") or {}).get("bootOrder") or 0) == level]
             servers = {}
-            for component in batch:
-                name = component["name"]
+            for name in batch:
+                component = components[name]
                 disks = [volumes[(name, n)] for n in range(len(component.get("disks") or []))]
                 server_id = self.box.create_server(
                     self._name(name),
@@ -1321,6 +1372,7 @@ class Validation(Restore):
                 servers[name] = self._made("servers", server_id)
             boot.update(self._wait_booted(servers))
             self._progress("restore", 60 + int(10 * len(boot) / total), itemsDone=len(boot), itemsTotal=total)
+        self._timed_gates(plan.after)
         return boot
 
     # --- in the guests: levels 2-4 through the probe --------------------

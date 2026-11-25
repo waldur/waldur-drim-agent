@@ -22,8 +22,11 @@ The run, in order:
    mapped; a port per interface, at its captured address where it is free;
 6. the servers, level by level of the ``depends-on`` graph (``bootOrder``
    breaks ties, §6.4), each level only once the startup gates on its edges
-   pass, checked from inside the target by a probe VM;
-7. gates ``before-applications``, then ``before-handover``;
+   pass, checked from inside the target by a probe VM; the boot stops at
+   the ``before-level`` gates (before the first component of their level)
+   and the ``before-applications`` gates (between the components the
+   applications do not need and the application tier), see ``gates``;
+7. gates ``before-checks``, then ``before-handover``;
 8. hand-over: the probe, its ports and groups, the run's key and the
    images are deleted; the recovered servers, volumes, networks, router and
    groups stay, running. DNS cut-over is manual (§8.3).
@@ -53,8 +56,20 @@ import yaml
 
 from waldur_site_agent_drim import package, sandbox
 from waldur_site_agent_drim.api import Unavailable
-from waldur_site_agent_drim.failures import Failure
-from waldur_site_agent_drim.backup import Aborted, Precondition
+from waldur_site_agent_drim.backup import Precondition
+from waldur_site_agent_drim.gates import (
+    APPLICATION_ROLES,
+    GATE_GRACE_SECONDS,
+    BootPlan,
+    Ended,
+    GateWaiter,
+    OperationFailed,
+    boot_batches,
+    boot_phases,
+    gate_budget,
+    operation_gates,
+    plan_boot,
+)
 from waldur_site_agent_drim.validate import (
     FAILED,
     POLL_SECONDS,
@@ -76,13 +91,8 @@ from waldur_site_agent_drim.validate import (
 
 logger = logging.getLogger(__name__)
 
-POSITIONS = ("before-transfer", "after-restore", "before-applications", "before-handover")
 CONTROL = "dr-service"
 DEFAULT_STARTUP_TIMEOUT = 600
-# How long past a gate's own timeout the run waits for Waldur to say it timed
-# out, before it gives up by itself (Waldur expires gates periodically).
-GATE_GRACE_SECONDS = 600
-TERMINAL = ("COMPLETED", "FAILED", "ABORTED")
 
 # Runs on the probe VM: each startup gate watched until its target answers,
 # from the probe itself or over SSH from the component the gate names.
@@ -151,103 +161,26 @@ main()
 """
 
 
-class Ended(Exception):
-    """Waldur has ended the operation (a gate timed out): stop, report nothing."""
+# A recovery failure: a §9 reason code and a §9.7 cause.
+RecoveryFailed = OperationFailed
 
-
-class RecoveryFailed(Failure):
-    """The recovery cannot go on: a §9 reason code and a §9.7 cause."""
-
-    def __init__(self, reason: str, cause: str, message: str, **references: Any) -> None:
-        """A reason code and cause, a message for the log, and references."""
-        super().__init__(message, cause, **references)
-        self.reason = reason
+__all__ = [
+    "APPLICATION_ROLES",
+    "GATE_GRACE_SECONDS",
+    "Ended",
+    "Recovery",
+    "RecoveryFailed",
+    "boot_batches",
+    "boot_phases",
+    "recovery_gates",
+    "startup_gates",
+]
 
 
 def recovery_gates(manifest: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
-    """``spec.recovery.gates`` of the command's manifest, checked."""
-    gates = (((manifest or {}).get("spec") or {}).get("recovery") or {}).get("gates") or []
-    seen = set()
-    for gate in gates:
-        if not isinstance(gate, dict) or not gate.get("id") or gate.get("position") not in POSITIONS:
-            msg = "the manifest's recovery gates are malformed"
-            raise Precondition(msg, "schema-invalid")
-        if gate["id"] in seen:
-            msg = f"the gate {gate['id']} is listed twice"
-            raise Precondition(msg, "schema-invalid")
-        seen.add(gate["id"])
-    return list(gates)
-
-
-def _boot_order(component: dict[str, Any]) -> int:
-    return int((component.get("restore") or {}).get("bootOrder") or 0)
-
-
-def boot_batches(manifest: dict[str, Any], vms: list[dict[str, Any]]) -> list[list[str]]:
-    """The servers in the order they boot: the depth in the ``depends-on``
-    graph, then ``bootOrder`` within a depth (§6.4). A cycle is refused."""
-    names = {c["name"] for c in vms}
-    edges: dict[str, set[str]] = {name: set() for name in names}
-    for row in (manifest.get("spec") or {}).get("relationships") or []:
-        if row.get("type") == "depends-on" and row.get("from") in names and row.get("to") in names:
-            edges[row["from"]].add(row["to"])
-    depth: dict[str, int] = {}
-    remaining = set(names)
-    while remaining:
-        ready = {n for n in remaining if all(t in depth for t in edges[n])}
-        if not ready:
-            msg = "the depends-on relationships form a cycle among " + ", ".join(sorted(remaining))
-            raise Precondition(msg, "dependency-cycle")
-        for name in ready:
-            depth[name] = 1 + max((depth[t] for t in edges[name]), default=-1)
-        remaining -= ready
-    order = {c["name"]: (depth[c["name"]], _boot_order(c)) for c in vms}
-    return [
-        sorted(n for n in names if order[n] == key) for key in sorted(set(order.values()))
-    ]
-
-
-APPLICATION_ROLES = ("web", "application")
-
-
-def boot_phases(
-    manifest: dict[str, Any], vms: list[dict[str, Any]], batches: list[list[str]]
-) -> tuple[list[list[str]], Optional[int]]:
-    """The batches in the order they boot, and where the application phase
-    starts (§9.6): first every component that is not web or application and
-    whose dependency closure holds none, then the web and application
-    components and everything depending on them. Without any role, the
-    batches as they are and None: the gates open after everything booted."""
-    roles = {c["name"]: c.get("role") for c in vms}
-    if not any(roles.values()):
-        return batches, None
-    names = set(roles)
-    edges: dict[str, set[str]] = {name: set() for name in names}
-    for row in (manifest.get("spec") or {}).get("relationships") or []:
-        if row.get("type") == "depends-on" and row.get("from") in names and row.get("to") in names:
-            edges[row["from"]].add(row["to"])
-
-    def closure(name: str) -> set[str]:
-        seen: set[str] = set()
-        todo = [name]
-        while todo:
-            for target in edges[todo.pop()]:
-                if target not in seen:
-                    seen.add(target)
-                    todo.append(target)
-        return seen
-
-    early = {
-        name
-        for name in names
-        if roles[name] not in APPLICATION_ROLES
-        and not any(roles[d] in APPLICATION_ROLES for d in closure(name))
-    }
-    first = [[n for n in batch if n in early] for batch in batches]
-    second = [[n for n in batch if n not in early] for batch in batches]
-    first = [b for b in first if b]
-    second = [b for b in second if b]
-    return first + second, len(first)
+    """The recover gates of a manifest (``spec.gates``, or the earlier
+    ``spec.recovery.gates``), checked."""
+    return operation_gates(manifest, "recover")
 
 
 def startup_gates(manifest: dict[str, Any], vms: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -311,8 +244,10 @@ def _in(address: Optional[str], cidr: str) -> bool:
         return False
 
 
-class Recovery(Restore):
+class Recovery(Restore, GateWaiter):
     """One recovery run."""
+
+    noun = "recovery"
 
     def __init__(  # noqa: PLR0913
         self,
@@ -419,15 +354,12 @@ class Recovery(Restore):
         if not vms:
             msg = "the package holds no VM to recover"
             raise Precondition(msg, "schema-invalid")
-        batches, split = boot_phases(manifest, vms, boot_batches(manifest, vms))
-        if split is None:
-            warning = (
-                "manifest has no component roles; before-applications gates opened after every component booted"
-            )
+        plan = plan_boot(manifest, vms, self.gates)
+        for warning in plan.warnings:
             logger.warning("Recovery %s: %s", self.operation, warning)
             self.warnings.append(warning)
         gates = startup_gates(manifest, vms)
-        level = {name: number for number, batch in enumerate(batches) for name in batch}
+        level = {name: number for number, batch in enumerate(plan.batches) for name in batch}
         for row in gates:
             if level[row["target"]] >= level[row["dependent"]]:
                 msg = f"the startup gate {row['edge']} waits for {row['target']}, which does not boot first"
@@ -436,7 +368,7 @@ class Recovery(Restore):
             msg = "the manifest has startup gates and no recovery probe_image/probe_flavor is configured"
             raise Precondition(msg, "probe-image-unusable")
         try:
-            self._gates("before-transfer")
+            self._wait_at("before-transfer")
             self.check_abort()
             self.box.open()
             if self.target.project_id and self.box.project_id != self.target.project_id:
@@ -451,12 +383,11 @@ class Recovery(Restore):
                 raise RecoveryFailed(
                     "validation-failed", "artifact-mismatch", f"{e.path} does not match the index", artifact=e.path
                 ) from e
-            self._gates("after-restore")
+            self._wait_at("after-restore")
             network = self._network(manifest, vms, bool(gates))
-            servers = self._boot(vms, batches, volumes, network, gates, split)
-            if split is None:
-                self._gates("before-applications")
-            self._gates("before-handover")
+            servers = self._boot(vms, plan, volumes, network, gates)
+            self._wait_at("before-checks")
+            self._wait_at("before-handover")
             self._handover(network)
         except BaseException as e:
             self._failed(e)
@@ -497,51 +428,6 @@ class Recovery(Restore):
                 self.operation,
                 ", ".join(f"{len(v)} {k}" for k, v in self.created.items() if v),
             )
-
-    # --- gates (§9.6) --------------------------------------------------
-
-    def _gates(self, position: str) -> None:
-        for gate in self.gates:
-            if gate["position"] == position:
-                self._wait_gate(gate)
-
-    def _wait_gate(self, gate: dict[str, Any]) -> None:
-        """Pause at WAITING_INPUT until Waldur says the gate is cleared."""
-        self.check_abort()
-        logger.info("Recovery %s waits at gate %s (%s)", self.operation, gate["id"], gate["position"])
-        self.emit("state-changed", state="WAITING_INPUT", instructionsRef=f"manifest:gates/{gate['id']}")
-        started = self.clock()
-        limit = gate.get("timeoutSeconds")
-        while True:
-            try:
-                command = self.read_command()
-            except Unavailable:
-                # Waldur briefly down: keep waiting at the gate.
-                logger.warning("Recovery %s: cannot read the command at gate %s; waiting", self.operation, gate["id"])
-                if isinstance(limit, int) and self.clock() - started > limit + GATE_GRACE_SECONDS:
-                    raise RecoveryFailed(
-                        "input-timeout", "gate-timed-out", f"gate {gate['id']} was not cleared in time", gate=gate["id"]
-                    ) from None
-                self.sleep(self.settings.gate_poll_interval)
-                continue
-            if (command.get("parameters") or {}).get("abortRequested"):
-                raise Aborted
-            entry: dict[str, Any] = next(
-                (g for g in command.get("gates") or [] if g.get("id") == gate["id"]), {}
-            )
-            state = entry.get("state") or "pending"
-            if state == "cleared":
-                break
-            if state == "timed-out" or str(command.get("state") or "").upper() in TERMINAL:
-                msg = f"gate {gate['id']} timed out; Waldur has failed the recovery"
-                raise Ended(msg)
-            if isinstance(limit, int) and self.clock() - started > limit + GATE_GRACE_SECONDS:
-                raise RecoveryFailed(
-                    "input-timeout", "gate-timed-out", f"gate {gate['id']} was not cleared in time", gate=gate["id"]
-                )
-            self.sleep(self.settings.gate_poll_interval)
-        logger.info("Gate %s cleared; recovery %s resumes", gate["id"], self.operation)
-        self.emit("state-changed", state="RUNNING")
 
     # --- the package ---------------------------------------------------
 
@@ -764,15 +650,15 @@ class Recovery(Restore):
     def _boot(  # noqa: C901
         self,
         vms: list[dict[str, Any]],
-        batches: list[list[str]],
+        plan: BootPlan,
         volumes: dict[tuple[str, int], str],
         network: dict[str, Any],
         gates: list[dict[str, Any]],
-        split: Optional[int] = None,
     ) -> dict[str, str]:
-        """Boot batch by batch; before each, wait for the startup gates on its
-        edges. Before batch ``split`` (the first of the application phase),
-        stop at the ``before-applications`` gates (§9.6)."""
+        """Boot batch by batch; before each, wait at the operation gates the
+        plan stops it at (§9.6), then for the startup gates on its edges.
+        The gates after the last batch close the boot."""
+        batches = plan.batches
         level_of = {name: number for number, batch in enumerate(batches) for name in batch}
         components = {c["name"]: c for c in vms}
         addresses = network["addresses"]
@@ -818,13 +704,14 @@ class Recovery(Restore):
                     row["script"] = gate_script(gate["check"], target_ip, gate["port"], gate["path"])
         keypair = None
         if rows:
-            keypair = self._start_probe(rows, network, len(batches), bool(key_holders))
+            keypair = self._start_probe(
+                rows, network, len(batches), bool(key_holders), sum(gate_budget(g) for g in plan.gates_within())
+            )
 
         servers: dict[str, str] = {}
         total = len(vms) or 1
         for number, batch in enumerate(batches):
-            if number == split:
-                self._gates("before-applications")
+            self._wait_gates(plan.stops.get(number, []))
             self.check_abort()
             waiting = [row for row in rows if row["dependent"] in batch]
             if waiting:
@@ -864,15 +751,20 @@ class Recovery(Restore):
                 "restore", 60 + int(25 * len(servers) / total), itemsDone=len(servers), itemsTotal=total
             )
             logger.info("Recovery %s: level %d of %d up", self.operation, number + 1, len(batches))
-        if split is not None and split >= len(batches):
-            self._gates("before-applications")
+        self._wait_gates(plan.after)
         return servers
 
     def _start_probe(
-        self, rows: list[dict[str, Any]], network: dict[str, Any], levels: int, needs_key: bool
+        self,
+        rows: list[dict[str, Any]],
+        network: dict[str, Any],
+        levels: int,
+        needs_key: bool,
+        waiting: int = 0,
     ) -> Optional[str]:
         """Boot the probe that watches the startup gates; returns the run's
-        keypair when a gate is checked from a component."""
+        keypair when a gate is checked from a component. ``waiting`` is how
+        long the boot may stand at operation gates, which the probe outlasts."""
         settings = self.settings
         private, keypair = "", None
         if needs_key:
@@ -887,8 +779,9 @@ class Recovery(Restore):
             ports.append(self._temp("ports", port_id))
         plan = {
             "users": list(settings.ssh_users),
-            # Every gate may wait for every level to boot.
-            "seconds": levels * settings.boot_timeout + sum(r["timeout"] for r in rows) + 600,
+            # Every gate may wait for every level to boot, and for people at
+            # the operation gates between the levels.
+            "seconds": levels * settings.boot_timeout + sum(r["timeout"] for r in rows) + waiting + 600,
             "rows": [
                 {k: r[k] for k in ("i", "host", "script", "target", "port")}
                 for r in rows

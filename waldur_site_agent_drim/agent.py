@@ -227,7 +227,7 @@ class Agent:
         )
 
     def _validation(
-        self, command: dict[str, Any], emit: Callable[..., Any], abort: Callable[[], bool]
+        self, command: dict[str, Any], emit: Callable[..., Any], abort: Callable[[], bool], uuid: str
     ) -> validate.Validation:
         settings = self.config.validation
         if settings is None:
@@ -251,7 +251,10 @@ class Agent:
             signer,
             settings,
             settings.parallel_restores or self.config.parallel_disks,
+            sleep=self.sleep,
             schema_path=self.config.schema_path,
+            read_command=lambda: self.api.command(uuid),
+            clock=self.clock,
         )
 
     def execute(self, operation: dict[str, Any]) -> None:
@@ -275,7 +278,7 @@ class Agent:
 
         try:
             if kind == "validate":
-                summary = self._validation(command, emit, abort).run()
+                summary = self._validation(command, emit, abort, uuid).run()
                 emit("validation-summary", **summary)
                 emit("completed")
                 logger.info(

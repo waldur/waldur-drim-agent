@@ -106,6 +106,8 @@ class ValidationConfig(BaseModel):
     # Addresses a restored VM must not reach (host:port, tcp), beside the
     # source's floating addresses and gateways.
     isolation_targets: list[str] = ["1.1.1.1:443", "8.8.8.8:53"]
+    # How often a validation waiting at a gate re-reads its command.
+    gate_poll_interval: int = Field(default=15, ge=10, le=30)
     # Disks restored at a time; defaults to ``parallel_disks``.
     parallel_restores: Optional[int] = Field(default=None, ge=1, le=32)
 

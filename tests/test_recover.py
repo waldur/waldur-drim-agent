@@ -5,6 +5,7 @@ import re
 import pytest
 
 from waldur_site_agent_drim import agent as agent_module
+from waldur_site_agent_drim import gates as gates_module
 from waldur_site_agent_drim import recover
 from waldur_site_agent_drim import sandbox as sandbox_module
 from waldur_site_agent_drim.backup import Precondition
@@ -55,7 +56,7 @@ class RecoverWaldur(FakeWaldur):
 
     def __init__(self, operations, command, clear_after=1):
         super().__init__(operations, command)
-        self.gate_states = {g["id"]: "pending" for g in command["manifest"]["spec"]["recovery"]["gates"]}
+        self.gate_states = {g["id"]: "pending" for g in self.listed()}
         self.clear_after = clear_after  # reads while waiting before a gate clears
         self.timeout = set()
         self.abort_at_gate = set()
@@ -63,6 +64,14 @@ class RecoverWaldur(FakeWaldur):
         self.made_at_event = []
         self.box = None
         self.state = "RUNNING"
+
+    def listed(self):
+        """The command's gates: its own operation's, from spec.gates or the earlier form."""
+        found = self._command["manifest"]
+        try:
+            return gates_module.operation_gates(found, self._command["operation"])
+        except Precondition:
+            return []
 
     def waiting_at(self):
         last = next((e for e in reversed(self.events) if e["event"] == "state-changed"), None)
@@ -85,8 +94,8 @@ class RecoverWaldur(FakeWaldur):
         result["state"] = self.state
         result["gates"] = [
             {"id": g["id"], "position": g["position"], "kind": g["kind"], "state": self.gate_states[g["id"]],
-             "clearedAt": None}
-            for g in self._command["manifest"]["spec"]["recovery"]["gates"]
+             "clearedAt": None, **({"level": g["level"]} if g["position"] == "before-level" else {})}
+            for g in self.listed()
         ]
         return result
 

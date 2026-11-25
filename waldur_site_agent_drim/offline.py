@@ -5,7 +5,8 @@ when Waldur is unreachable. It never builds a Waldur client. What Waldur
 supplies online comes from elsewhere:
 
 - **the command** is built from the package's own ``manifest.yaml`` (its
-  ``spec.recovery.gates`` and ``spec.profiles`` included) and the agent's
+  recover gates, ``spec.gates`` or the earlier ``spec.recovery.gates``, and
+  ``spec.profiles`` included) and the agent's
   configuration (store, target);
 - **the trust anchor** that Waldur's ``indexChecksum`` gives online is, in
   order: ``--index-sha256``; or a validation report of that revision whose
@@ -41,6 +42,7 @@ import yaml
 
 from waldur_site_agent_drim import config as config_module
 from waldur_site_agent_drim import failures, package, recover, sandbox, signing, validate
+from waldur_site_agent_drim import gates as gates_module
 from waldur_site_agent_drim.api import PROTOCOL_VERSION
 from waldur_site_agent_drim.backup import Aborted, Precondition
 
@@ -482,7 +484,8 @@ class Gates:
             {
                 "id": gate_id,
                 "position": gate["position"],
-                "kind": gate["kind"],
+                **({"level": gate["level"]} if gate["position"] == "before-level" else {}),
+                "kind": gate.get("kind"),
                 "state": self.states[gate_id],
                 "clearedAt": (self.record.get(gate_id) or {}).get("clearedAt"),
             }
@@ -495,11 +498,12 @@ class Gates:
             "title": gate.get("title", ""),
             "kind": gate.get("kind"),
             "position": gate.get("position"),
+            **({"level": gate.get("level")} if gate.get("position") == "before-level" else {}),
             "openedAt": now(),
         }
         if self.mode == "skip":
             entry.update(decision="skipped", actions=[])
-            self.say(f"Gate {gate.get('title')!r} ({gate.get('kind')}, {gate.get('position')}) SKIPPED")
+            self.say(f"Gate {gate.get('title')!r} ({gate.get('kind')}, {gates_module.label(gate)}) SKIPPED")
         elif self.mode == "file":
             entry.update(decision="cleared", actions=self.decisions.get(gate["id"], []))
             self.say(f"Gate {gate.get('title')!r} cleared from the gates file")
@@ -532,7 +536,7 @@ class Gates:
     def _interactive(self, gate: dict[str, Any]) -> list[dict[str, Any]]:
         kind = gate.get("kind")
         self.say("")
-        self.say(f"=== Gate: {gate.get('title')} ({kind}, {gate.get('position')}) ===")
+        self.say(f"=== Gate: {gate.get('title')} ({kind}, {gates_module.label(gate)}) ===")
         section = runbook_section(self.manifest, str(gate.get("title") or ""))
         if section:
             self.say(section)
