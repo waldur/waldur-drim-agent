@@ -22,7 +22,7 @@ from typing import Any, Callable, Optional
 
 from waldur_site_agent_drim import api as api_module
 from waldur_site_agent_drim import config as config_module
-from waldur_site_agent_drim import offline, package, recover, sandbox, signing, validate
+from waldur_site_agent_drim import failures, offline, package, recover, sandbox, signing, validate
 from waldur_site_agent_drim.backup import Aborted, Backup, Precondition
 from waldur_site_agent_drim.cloud import Cloud, RbdReader
 
@@ -36,11 +36,6 @@ def producer_version() -> str:
     except PackageNotFoundError:
         return "unknown"
 
-
-def _storage_errors() -> tuple:
-    from botocore.exceptions import BotoCoreError, ClientError  # noqa: PLC0415
-
-    return (BotoCoreError, ClientError)
 
 
 class Agent:
@@ -88,18 +83,26 @@ class Agent:
         return handled
 
     def _fail_interrupted(self, operation: dict[str, Any]) -> None:
-        emit = api_module.Emitter(self.api, operation["uuid"], operation["last_seq"])
-        logger.warning("Operation %s was interrupted; reporting it failed", operation["uuid"])
+        uuid = operation["uuid"]
+        emit = api_module.Emitter(self.api, uuid, operation["last_seq"])
         kind = str(operation.get("operation") or "")
         try:
             if kind == "validate" and self.config.validation:
                 # The restored copy of a run that died with the agent.
-                self.cleanup(operation["uuid"])
+                self.cleanup(uuid)
             elif kind == "recover" and self.config.recovery:
-                self._cleanup_recovery(operation["uuid"])
-        except Exception:
-            logger.exception("Could not clean up after operation %s", operation["uuid"])
-        emit("failed", reasonCode="internal-error")
+                self._cleanup_recovery(uuid)
+        except Exception as e:
+            reason, detail = failures.report(e, uuid, kind, logger)
+            emit("failed", reasonCode=reason, detail={**detail, "cause": "unexpected"})
+            return
+        incident = failures.incident(uuid)
+        logger.error(
+            "Operation %s was interrupted by a restart of the agent, incident %s; reported aborted",
+            uuid,
+            incident,
+        )
+        emit("aborted", detail={"cause": "interrupted", "incident": incident})
 
     def _cleanup_recovery(self, uuid: str) -> None:
         """What an interrupted recovery made: deleted, unless the target keeps it."""
@@ -123,7 +126,7 @@ class Agent:
         settings = self.config.validation
         if settings is None:
             msg = "validation is not configured"
-            raise Precondition(msg)
+            raise Precondition(msg, "target-not-configured")
         return sandbox.Sandbox(
             operation,
             self.config.openstack.cloud,
@@ -146,15 +149,15 @@ class Agent:
         settings = self.config.recovery
         if settings is None:
             msg = "recovery is not configured"
-            raise Precondition(msg)
+            raise Precondition(msg, "target-not-configured")
         profile = (command.get("parameters") or {}).get("profile")
         if not profile:
             msg = "the recover command names no DR profile"
-            raise Precondition(msg)
+            raise Precondition(msg, "profile-missing")
         target = settings.targets.get(str(profile))
         if target is None:
             msg = f"no recovery target is configured for the DR profile {profile!r}"
-            raise Precondition(msg)
+            raise Precondition(msg, "target-not-configured", profile=str(profile))
         return target
 
     def _recovery(
@@ -200,19 +203,19 @@ class Agent:
     def _s3(self, command: dict[str, Any]) -> Any:
         if not command.get("store"):
             msg = "the command names no package store"
-            raise Precondition(msg)
+            raise Precondition(msg, "store-not-configured")
         named = command["store"]
         store = self.config.store_for(named)
         if not store.endpoint:
             msg = f"the store {store.bucket!r} has no configured endpoint"
-            raise Precondition(msg)
+            raise Precondition(msg, "store-not-configured", resource="store")
         if named.get("bucket") != store.bucket:
             msg = f"the command names bucket {named.get('bucket')!r}, not the configured {store.bucket!r}"
-            raise Precondition(msg)
+            raise Precondition(msg, "store-mismatch", resource="store")
         known = (store.waldur_endpoint or store.endpoint).rstrip("/")
         if named.get("endpoint") and str(named["endpoint"]).rstrip("/") != known:
             msg = f"the command names endpoint {named['endpoint']!r}, not the configured {known!r}"
-            raise Precondition(msg)
+            raise Precondition(msg, "store-mismatch", resource="store")
         # From here on the configured store is the only one used.
         command["store"] = {**named, "bucket": store.bucket, "endpoint": store.endpoint}
         return self.s3_factory(
@@ -229,14 +232,14 @@ class Agent:
         settings = self.config.validation
         if settings is None:
             msg = "validation is not configured"
-            raise Precondition(msg)
+            raise Precondition(msg, "target-not-configured")
         if not self.config.signing_key_path:
             msg = "no signing key is configured: an unsigned report is no evidence"
-            raise Precondition(msg)
+            raise Precondition(msg, "signing-key-missing")
         try:
             signer = signing.Signer.load(self.config.signing_key_path)
         except signing.SigningKeyError as e:
-            raise Precondition(str(e)) from e
+            raise Precondition(str(e), "signing-key-missing") from e
         s3 = self._s3(command)
         return validate.Validation(
             command,
@@ -289,7 +292,7 @@ class Agent:
                 return
             if kind != "backup":
                 msg = f"this DR service cannot {kind} yet"
-                raise Precondition(msg)
+                raise Precondition(msg, "unsupported-operation")
             s3 = self._s3(command)
             stored = Backup(
                 command,
@@ -307,27 +310,18 @@ class Agent:
             ).run()
             emit("package-stored", **stored)
         except Aborted:
-            emit("aborted")
+            logger.info("Operation %s aborted as Waldur asked", uuid)
+            emit("aborted", detail={"cause": "abort-requested"})
             return
         except recover.Ended as e:
             # Waldur has failed the operation already; nothing more to say.
             logger.warning("Operation %s: %s", uuid, e)
             return
-        except recover.RecoveryFailed as e:
-            logger.warning("Operation %s: %s", uuid, e)
-            emit("failed", reasonCode=e.reason, **({"detail": e.detail} if e.detail else {}))
-            return
-        except (Precondition, LookupError) as e:
-            logger.warning("Operation %s: %s", uuid, e)
-            emit("failed", reasonCode="precondition-failed")
-            return
-        except _storage_errors():
-            logger.exception("Operation %s: package store error", uuid)
-            emit("failed", reasonCode="storage-error")
-            return
-        except Exception:
-            logger.exception("Operation %s failed", uuid)
-            emit("failed", reasonCode="internal-error")
+        except Exception as e:
+            # One place says why (§9.7): a cause and references for Waldur,
+            # the exception and its traceback for the log, under one incident.
+            reason, detail = failures.report(e, uuid, str(kind or ""), logger)
+            emit("failed", reasonCode=reason, detail=detail)
             return
         emit("completed")
         logger.info("Operation %s completed: revision %s", uuid, stored["revision"])

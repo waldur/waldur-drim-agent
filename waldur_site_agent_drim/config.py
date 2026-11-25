@@ -217,8 +217,10 @@ class AgentConfig(BaseModel):
         for candidate in self.stores:
             if not candidate.uuid and candidate.bucket == store.get("bucket"):
                 return candidate
+        from waldur_site_agent_drim.failures import Precondition  # noqa: PLC0415
+
         msg = f"No credentials configured for the store {store.get('name')!r}"
-        raise LookupError(msg)
+        raise Precondition(msg, "store-not-configured", resource="store")
 
 
 def load(path: str) -> AgentConfig:

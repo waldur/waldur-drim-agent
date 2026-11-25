@@ -215,7 +215,7 @@ def test_an_interactive_recovery_clears_each_gate_with_named_people(lab):
     assert recover(tool, stored) == offline.EXIT_OK
     report, key = report_of(s3, stored)
     assert report["kind"] == "DRIMOfflineRecoveryReport"
-    assert report["outcome"] == "completed"
+    assert report["outcome"]["status"] == "completed"
     assert report["revision"] == stored["revision"]
     assert report["package"]["indexSha256"] == stored["indexChecksum"]
     assert report["trust"] == {"anchor": "index-sha256"}
@@ -246,7 +246,7 @@ def test_nothing_is_made_before_the_first_gate_clears(lab):
     assert recover(tool, stored) == offline.EXIT_ABORTED
     assert boxes[0].made == []
     report, _ = report_of(s3, stored)
-    assert report["outcome"] == "aborted"
+    assert report["outcome"]["status"] == "aborted"
     assert {g["gate"]: g["decision"] for g in report["gates"]}[APPROVAL] == "aborted"
 
 
@@ -266,7 +266,7 @@ def test_a_tampered_disk_is_refused_before_anything_is_created(lab):
     assert recover(make(["bob", "carol"]), stored) == offline.EXIT_REFUSED
     assert boxes[0].made == []
     report, _ = report_of(s3, stored)
-    assert report["outcome"] == "failed" and report["reason"] == "validation-failed"
+    assert report["outcome"]["status"] == "failed" and report["outcome"]["reasonCode"] == "validation-failed"
     assert {g["decision"] for g in report["gates"]} == {"not-reached"}
 
 
@@ -423,7 +423,7 @@ def test_ctrl_c_aborts_and_tears_down(lab):
     box = boxes[0]
     assert box.made and sorted(box.deleted) == sorted(box.made)
     report, _ = report_of(s3, stored)
-    assert report["outcome"] == "aborted"
+    assert report["outcome"]["status"] == "aborted"
 
 
 def test_keep_on_failure_keeps_what_an_aborted_offline_run_made(lab):
@@ -497,3 +497,34 @@ def test_cleanup_bases_deletes_the_bases_no_volume_clones_from(lab):
     assert "web-1-disk-0-base: still the base of a volume; kept" in lines
     with pytest.raises(offline.Refused):
         tool.cleanup_bases("elsewhere")
+
+
+def test_the_report_says_why_and_the_log_has_the_incident(lab, caplog):
+    import logging
+
+    make, s3, _, lines, _, stored = lab
+    key = f"sys/{stored['revision']}/snapshots/vm/db-1/disk-1"
+    s3.objects[key] = s3.objects[key][:-9] + b"corrupted"
+    with caplog.at_level(logging.ERROR):
+        assert recover(make(), stored, gates_mode="skip") == offline.EXIT_REFUSED
+    report, key = report_of(s3, stored)
+    outcome = report["outcome"]
+    assert outcome["cause"] == "artifact-mismatch"
+    assert outcome["detail"]["artifact"] == "snapshots/vm/db-1/disk-1"
+    assert any(outcome["incident"] in r.getMessage() and r.exc_info for r in caplog.records)
+    events = [json.loads(line) for line in s3.objects[key.replace("report.json", "events.jsonl")].splitlines()]
+    assert events[-1]["detail"]["cause"] == "artifact-mismatch"
+    assert any(outcome["incident"] in line for line in lines)
+
+
+def test_ctrl_c_is_an_operator_abort(lab):
+    make, s3, _, _, _, stored = lab
+    tools = []
+
+    def on_box(box):
+        box.on_server = lambda: tools[0].interrupt()
+
+    tools.append(make(on_box=on_box))
+    assert recover(tools[0], stored, gates_mode="skip") == offline.EXIT_ABORTED
+    report, _ = report_of(s3, stored)
+    assert report["outcome"]["cause"] == "operator-abort" and report["outcome"]["incident"]

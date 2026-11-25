@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from typing import Any, Callable, Optional
 
 from waldur_site_agent_drim import rbddiff
+from waldur_site_agent_drim.failures import WaitFailed, WaitTimeout, resource_of
 
 POLL_SECONDS = 3
 SNAPSHOT_TIMEOUT = 30 * 60
@@ -54,10 +55,10 @@ class Cloud:
                 return status
             if status in FAILED:
                 msg = f"{what} went to {status}"
-                raise RuntimeError(msg)
+                raise WaitFailed(msg, resource_of(what) or "compute")
             if time.monotonic() > deadline:
                 msg = f"{what} still {status}"
-                raise TimeoutError(msg)
+                raise WaitTimeout(msg, resource_of(what) or "compute")
             time.sleep(POLL_SECONDS)
 
     def volume_project(self, volume_id: str) -> str:

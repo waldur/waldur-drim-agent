@@ -24,6 +24,8 @@ import time
 from collections.abc import Iterable
 from typing import Any, Callable, Optional
 
+from waldur_site_agent_drim.failures import TargetUnusable, WaitFailed, WaitTimeout, resource_of
+
 logger = logging.getLogger(__name__)
 
 POLL_SECONDS = 3
@@ -173,10 +175,10 @@ class Sandbox:
                 return status
             if status in ("error", "ERROR", "killed", "deleted"):
                 msg = f"{what} went to {status}"
-                raise RuntimeError(msg)
+                raise WaitFailed(msg, resource_of(what) or "compute")
             if time.monotonic() > deadline:
                 msg = f"{what} still {status}"
-                raise TimeoutError(msg)
+                raise WaitTimeout(msg, resource_of(what) or "compute")
             time.sleep(POLL_SECONDS)
 
     # --- lookups -------------------------------------------------------
@@ -196,7 +198,7 @@ class Sandbox:
         ]
         if not candidates:
             msg = f"no flavor has {cpu} vCPUs and {ram_mib} MiB"
-            raise LookupError(msg)
+            raise TargetUnusable(msg, "flavor-unavailable", resource="compute")
         best = min(candidates, key=lambda f: (f.vcpus, f.ram, f.disk or 0, f.name))
         return best.id, int(best.vcpus), int(best.ram)
 
@@ -216,17 +218,17 @@ class Sandbox:
             matches = [i for i in self.conn.image.images(name=name_or_id) if i.name == name_or_id]
             if len(matches) > 1:
                 msg = f"{len(matches)} images are named {name_or_id!r}; name it by id"
-                raise LookupError(msg)
+                raise TargetUnusable(msg, "probe-image-unusable", resource="image")
             if not matches:
                 msg = f"no image {name_or_id!r}"
-                raise LookupError(msg)
+                raise TargetUnusable(msg, "probe-image-unusable", resource="image")
             image = matches[0]
         if image.visibility != "public" and image.owner != self.project_id:
             msg = f"the image {name_or_id!r} is neither public nor owned by the project"
-            raise LookupError(msg)
+            raise TargetUnusable(msg, "probe-image-unusable", resource="image")
         if image.status != "active":
             msg = f"the image {name_or_id!r} is {image.status}"
-            raise LookupError(msg)
+            raise TargetUnusable(msg, "probe-image-unusable", resource="image")
         return image.id
 
     # --- network -------------------------------------------------------
@@ -269,7 +271,7 @@ class Sandbox:
             if int(subnet.ip_version or 4) == 4:  # noqa: PLR2004
                 return network.id, subnet.id, subnet.cidr
         msg = f"network {name_or_id} has no IPv4 subnet"
-        raise LookupError(msg)
+        raise TargetUnusable(msg, "target-not-configured", resource="network")
 
     def create_router(self, name: str, external_network: str) -> str:
         """A router with its gateway on ``external_network``."""
@@ -634,7 +636,7 @@ class RecoveryTarget(Sandbox):
         """Connect to the target project; returns None (it is not ours)."""
         if not (self.scoped_cloud or self.project_id):
             msg = "a recovery target names its project_id or a scoped cloud"
-            raise ValueError(msg)
+            raise TargetUnusable(msg, "target-not-configured")
         super().open()
         return None
 

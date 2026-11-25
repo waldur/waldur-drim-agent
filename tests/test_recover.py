@@ -235,6 +235,11 @@ def setup():
     return make, boxes, config, stored
 
 
+def refs(event):
+    """An event's detail without its incident (which varies)."""
+    return {k: v for k, v in event["detail"].items() if k != "incident"}
+
+
 def names(waldur):
     return [e["event"] for e in waldur.events]
 
@@ -410,7 +415,7 @@ def test_a_startup_gate_that_never_passes_fails_the_recovery(setup):
     failed = waldur.events[-1]
     assert failed["event"] == "failed"
     assert failed["reasonCode"] == "precondition-failed"
-    assert failed["detail"] == {"component": "web-1"}
+    assert refs(failed) == {"cause": "startup-gate-failed", "component": "web-1", "gate": "db-1"}
     box = boxes[0]
     assert list(recovered(box)) == ["db-1"]  # web-1 was never created
     assert sorted(box.deleted) == sorted(box.made)
@@ -424,7 +429,8 @@ def test_a_probe_that_fails_fails_the_gate(setup):
 
     agent, waldur = make(gates=[], configure=configure)
     agent.poll()
-    assert waldur.events[-1]["reasonCode"] == "precondition-failed"
+    assert waldur.events[-1]["reasonCode"] == "internal-error"
+    assert refs(waldur.events[-1]) == {"cause": "guest-unreachable", "component": "web-1", "gate": "db-1"}
     assert sorted(boxes[0].deleted) == sorted(boxes[0].made)
 
 
@@ -457,7 +463,7 @@ def test_a_wrong_index_checksum_makes_nothing(setup):
     waldur._command["parameters"]["indexChecksum"] = "0" * 64
     agent.poll()
     assert waldur.events[-1]["reasonCode"] == "validation-failed"
-    assert waldur.events[-1]["detail"] == {"artifact": "index.json"}
+    assert refs(waldur.events[-1])["artifact"] == "index.json"
     assert "state-changed" not in names(waldur)
     assert boxes[0].made == []
 
@@ -488,8 +494,8 @@ def test_an_interrupted_recovery_is_torn_down_and_failed(setup):
     make, boxes, _, _ = setup
     agent, waldur = make(state="WAITING_INPUT")
     agent.poll()
-    assert names(waldur) == ["failed"]
-    assert waldur.events[0]["reasonCode"] == "internal-error"
+    assert names(waldur) == ["aborted"]
+    assert waldur.events[0]["detail"]["cause"] == "interrupted"
     assert sorted(boxes[0].deleted) == ["fake-network-8", "fake-server-9"]
 
 
@@ -582,7 +588,7 @@ def test_a_hostile_revision_or_index_path_is_refused_before_anything_is_made(set
     finally:
         s3.objects[key] = original
     assert waldur.events[-1]["reasonCode"] == "validation-failed"
-    assert waldur.events[-1]["detail"] == {"artifact": "index.json"}
+    assert refs(waldur.events[-1])["artifact"] == "index.json"
     assert boxes[-1].made == []
 
 
@@ -642,7 +648,7 @@ def test_a_copy_of_another_revision_is_refused(setup):
     waldur._command["parameters"]["revision"] = "2027-01-01T00-00-00Z"  # same indexChecksum
     agent.poll()
     assert waldur.events[-1]["reasonCode"] == "validation-failed"
-    assert waldur.events[-1]["detail"] == {"artifact": "index.json"}
+    assert refs(waldur.events[-1])["artifact"] == "index.json"
     assert boxes[-1].made == []
 
 
@@ -659,7 +665,7 @@ def test_verify_first_checks_every_disk_before_anything_is_made(setup):
     finally:
         config.recovery.verify_first = False
     assert waldur.events[-1]["reasonCode"] == "validation-failed"
-    assert waldur.events[-1]["detail"] == {"artifact": "snapshots/vm/db-1/disk-1"}
+    assert refs(waldur.events[-1]) == {"cause": "artifact-mismatch", "artifact": "snapshots/vm/db-1/disk-1"}
     assert "state-changed" not in names(waldur)  # nobody was asked to clear a gate
     assert boxes[-1].made == []
     # Without it, the restore catches the disk and tears down.
@@ -690,3 +696,39 @@ def test_images_that_volumes_clone_from_are_kept_as_named_bases(setup, caplog):
     assert "drimr-" not in json.dumps(waldur.events)
     done = [r.getMessage() for r in caplog.records if "completed: recovered" in r.getMessage()][0]
     assert "web-1-disk-0-base" in done
+
+
+def test_a_missing_target_names_the_profile(setup):
+    make, boxes, _, _ = setup
+    agent, waldur = make(profile="lab-dr-tenant")
+    agent.poll()
+    event = waldur.events[-1]
+    assert event["reasonCode"] == "precondition-failed"
+    assert refs(event) == {"cause": "target-not-configured", "profile": "lab-dr-tenant"}
+
+
+def test_a_gate_waldur_never_settles_times_out_by_the_agents_backstop(setup):
+    make, boxes, _, _ = setup
+    agent, waldur = make(gates=[gate(APPROVAL, "before-transfer", "approval", timeoutSeconds=60)], clear_after=10**9)
+    agent.poll()
+    event = waldur.events[-1]
+    assert event["reasonCode"] == "input-timeout"
+    assert refs(event) == {"cause": "gate-timed-out", "gate": APPROVAL}
+    assert boxes[0].made == []
+
+
+def test_a_server_that_never_becomes_active_is_a_boot_timeout(setup, monkeypatch):
+    from waldur_site_agent_drim import validate as validate_module
+
+    make, boxes, config, _ = setup
+    monkeypatch.setattr(validate_module.time, "monotonic", iter(range(0, 10**9, 400)).__next__)
+
+    def configure(box):
+        box.server_status = lambda server_id: "BUILD"
+
+    agent, waldur = make(gates=[], configure=configure)
+    agent.poll()
+    event = waldur.events[-1]
+    assert event["reasonCode"] == "internal-error"
+    assert refs(event) == {"cause": "boot-timeout", "component": "db-1", "resource": "compute"}
+    assert sorted(boxes[0].deleted) == sorted(boxes[0].made)

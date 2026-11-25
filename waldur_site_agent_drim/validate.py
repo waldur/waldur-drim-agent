@@ -53,7 +53,9 @@ from typing import Any, Callable, Optional
 import yaml
 
 from waldur_site_agent_drim import package, sandbox
+from waldur_site_agent_drim import failures
 from waldur_site_agent_drim.backup import Aborted, Precondition
+from waldur_site_agent_drim.failures import ValidationFailed
 from waldur_site_agent_drim.signing import ALGORITHM, Signer
 
 logger = logging.getLogger(__name__)
@@ -177,12 +179,12 @@ main()
 """
 
 
-class ChecksumMismatch(Exception):
+class ChecksumMismatch(ValidationFailed):
     """An artifact's bytes are not what the index says."""
 
     def __init__(self, path: str) -> None:
         """Name the artifact."""
-        super().__init__(path)
+        super().__init__(path, "artifact-mismatch", artifact=path)
         self.path = path
 
 
@@ -583,7 +585,7 @@ class Restore:
         if wanted:
             if not package.is_revision(wanted):
                 msg = "the command names a revision that is not a revision name"
-                raise Precondition(msg)
+                raise Precondition(msg, "schema-invalid")
             return str(wanted)
         # The newest complete one: a revision being written has no index yet.
         for revision in reversed(reader.revisions()):
@@ -595,7 +597,7 @@ class Restore:
                 raise
             return revision
         msg = "the store holds no complete package of this infosystem"
-        raise Precondition(msg)
+        raise Precondition(msg, "package-missing")
 
     @staticmethod
     def _vms(manifest: dict[str, Any]) -> list[dict[str, Any]]:
@@ -701,7 +703,14 @@ class Restore:
             except Exception as e:
                 if failure:
                     raise failure[0] from None
-                if attempt == UPLOAD_ATTEMPTS or self._stop.is_set():
+                if self._stop.is_set():
+                    raise
+                if attempt == UPLOAD_ATTEMPTS:
+                    if failures.classify(e)[1] in ("unexpected", "cloud-api-error"):
+                        msg = f"the upload of {path} broke off {UPLOAD_ATTEMPTS} times"
+                        raise failures.Failure(
+                            msg, "image-upload-failed", component=component["name"], artifact=path, resource="image"
+                        ) from e
                     raise
                 logger.warning(
                     "Upload of %s broke off (%s); retrying from the store (%d/%d)",
@@ -943,7 +952,7 @@ class Validation(Restore):
         except Exception as e:
             if _missing(e):
                 msg = f"the store has no package revision {revision}"
-                raise Precondition(msg) from e
+                raise Precondition(msg, "package-missing") from e
             raise
         index_sha = hashlib.sha256(index_bytes).hexdigest()
         index = json.loads(index_bytes)
@@ -1702,7 +1711,7 @@ def _unit(name: str) -> str:
     """A unit name, safe to put on a command line."""
     if not re.match(r"^[A-Za-z0-9@._:-]+$", name):
         msg = f"not a unit name: {name!r}"
-        raise Precondition(msg)
+        raise Precondition(msg, "schema-invalid")
     return name
 
 

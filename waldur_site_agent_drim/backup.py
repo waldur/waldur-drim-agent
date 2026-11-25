@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from waldur_site_agent_drim import package
+from waldur_site_agent_drim.failures import Precondition
 from waldur_site_agent_drim.cloud import Cloud, RbdReader, rbd_id
 
 logger = logging.getLogger(__name__)
@@ -39,9 +40,6 @@ PROGRESS_SECONDS = 10
 class Aborted(Exception):
     """Waldur asked the operation to stop."""
 
-
-class Precondition(Exception):
-    """The command cannot be executed as given."""
 
 
 class _Stopped(Exception):
@@ -107,14 +105,14 @@ class Backup:
             volumes = source.get("volumes") or []
             if not volumes:
                 msg = f"{component['name']}: no volumes to capture"
-                raise Precondition(msg)
+                raise Precondition(msg, "schema-invalid", component=component["name"])
             if len(volumes) != len(component["disks"]):
                 msg = f"{component['name']}: the volumes do not match the disks"
-                raise Precondition(msg)
+                raise Precondition(msg, "schema-invalid", component=component["name"])
             result.append((component, [str(volume.get("id") or "") for volume in volumes]))
         if not result:
             msg = "the manifest has no VM to capture"
-            raise Precondition(msg)
+            raise Precondition(msg, "schema-invalid")
         return result
 
     def _check_projects(self, vms: list[tuple[dict[str, Any], list[str]]]) -> None:
@@ -123,7 +121,7 @@ class Backup:
         every project."""
         if not self.allowed_projects:
             msg = "no openstack.allowed_projects are configured"
-            raise Precondition(msg)
+            raise Precondition(msg, "project-not-allowed")
         for component, volume_ids in vms:
             checks = [("volume", v, self.cloud.volume_project) for v in volume_ids]
             server = (component.get("source") or {}).get("serverId")
@@ -132,7 +130,12 @@ class Backup:
             for kind, resource_id, project_of in checks:
                 if project_of(resource_id) not in self.allowed_projects:
                     msg = f"{component['name']}: the {kind} is not in an allowed project"
-                    raise Precondition(msg)
+                    raise Precondition(
+                        msg,
+                        "project-not-allowed",
+                        component=component["name"],
+                        resource="compute" if kind == "server" else "volume",
+                    )
 
     def _export_all(
         self,
@@ -293,7 +296,7 @@ class Backup:
                         rbd_id(volume_id)
                     except ValueError as e:
                         msg = f"{component['name']}: a volume id is not a Cinder id"
-                        raise Precondition(msg) from e
+                        raise Precondition(msg, "schema-invalid", component=component["name"]) from e
         self._check_projects(vms)
         try:
             # --- snapshot: all of them together, as close in time as possible

@@ -323,7 +323,9 @@ def test_an_operation_running_before_a_restart_is_failed(setup):
     make, _, clouds, _ = setup
     agent, waldur = make(operations=[{"uuid": TASK, "state": "RUNNING", "last_seq": 4}])
     agent.poll()
-    assert waldur.events == [{**waldur.events[0], "event": "failed", "seq": 5}]
+    assert waldur.events == [{**waldur.events[0], "event": "aborted", "seq": 5}]
+    assert waldur.events[0]["detail"]["cause"] == "interrupted"
+    assert waldur.events[0]["detail"]["incident"].startswith(TASK[:8] + "-")
     assert clouds == []
 
 

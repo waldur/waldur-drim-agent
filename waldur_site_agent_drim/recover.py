@@ -53,6 +53,7 @@ import yaml
 
 from waldur_site_agent_drim import package, sandbox
 from waldur_site_agent_drim.api import Unavailable
+from waldur_site_agent_drim.failures import Failure
 from waldur_site_agent_drim.backup import Aborted, Precondition
 from waldur_site_agent_drim.validate import (
     FAILED,
@@ -154,14 +155,13 @@ class Ended(Exception):
     """Waldur has ended the operation (a gate timed out): stop, report nothing."""
 
 
-class RecoveryFailed(Exception):
-    """The recovery cannot go on; ``reason`` is a §9 reason code."""
+class RecoveryFailed(Failure):
+    """The recovery cannot go on: a §9 reason code and a §9.7 cause."""
 
-    def __init__(self, reason: str, message: str, **detail: Any) -> None:
-        """A reason code, a message for the log, and the event's detail."""
-        super().__init__(message)
+    def __init__(self, reason: str, cause: str, message: str, **references: Any) -> None:
+        """A reason code and cause, a message for the log, and references."""
+        super().__init__(message, cause, **references)
         self.reason = reason
-        self.detail = detail
 
 
 def recovery_gates(manifest: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -171,10 +171,10 @@ def recovery_gates(manifest: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
     for gate in gates:
         if not isinstance(gate, dict) or not gate.get("id") or gate.get("position") not in POSITIONS:
             msg = "the manifest's recovery gates are malformed"
-            raise Precondition(msg)
+            raise Precondition(msg, "schema-invalid")
         if gate["id"] in seen:
             msg = f"the gate {gate['id']} is listed twice"
-            raise Precondition(msg)
+            raise Precondition(msg, "schema-invalid")
         seen.add(gate["id"])
     return list(gates)
 
@@ -197,7 +197,7 @@ def boot_batches(manifest: dict[str, Any], vms: list[dict[str, Any]]) -> list[li
         ready = {n for n in remaining if all(t in depth for t in edges[n])}
         if not ready:
             msg = "the depends-on relationships form a cycle among " + ", ".join(sorted(remaining))
-            raise Precondition(msg)
+            raise Precondition(msg, "dependency-cycle")
         for name in ready:
             depth[name] = 1 + max((depth[t] for t in edges[name]), default=-1)
         remaining -= ready
@@ -225,14 +225,14 @@ def startup_gates(manifest: dict[str, Any], vms: list[dict[str, Any]]) -> list[d
             continue
         if check not in ("tcp", "http"):
             msg = f"the startup gate {edge} uses a {check} check, which this DR service cannot run"
-            raise Precondition(msg)
+            raise Precondition(msg, "startup-gate-refused", component=dependent, gate=depended)
         target, port, path = parse_target(str(gate.get("target") or depended), check)
         if target not in names or port is None:
             msg = f"the startup gate {edge} names no restored target and port"
-            raise Precondition(msg)
+            raise Precondition(msg, "startup-gate-refused", component=dependent)
         if check == "http" and not SAFE_PATH.match(path):
             msg = f"the startup gate {edge} names an unsupported path"
-            raise Precondition(msg)
+            raise Precondition(msg, "startup-gate-refused", component=dependent, gate=depended)
         rows.append(
             {
                 "dependent": dependent,
@@ -374,24 +374,24 @@ class Recovery(Restore):
         vms = self._vms(manifest)
         if not vms:
             msg = "the package holds no VM to recover"
-            raise Precondition(msg)
+            raise Precondition(msg, "schema-invalid")
         batches = boot_batches(manifest, vms)
         gates = startup_gates(manifest, vms)
         level = {name: number for number, batch in enumerate(batches) for name in batch}
         for row in gates:
             if level[row["target"]] >= level[row["dependent"]]:
                 msg = f"the startup gate {row['edge']} waits for {row['target']}, which does not boot first"
-                raise Precondition(msg)
+                raise Precondition(msg, "startup-gate-refused", component=row["dependent"], gate=row["target"])
         if gates and not (self.settings.probe_image and self.settings.probe_flavor):
             msg = "the manifest has startup gates and no recovery probe_image/probe_flavor is configured"
-            raise Precondition(msg)
+            raise Precondition(msg, "probe-image-unusable")
         try:
             self._gates("before-transfer")
             self.check_abort()
             self.box.open()
             if self.target.project_id and self.box.project_id != self.target.project_id:
                 msg = "the recovery target's connection is not scoped to its configured project"
-                raise Precondition(msg)
+                raise Precondition(msg, "project-not-allowed")
             self.flavors = {c["name"]: self._flavor(c) for c in vms}
             volumes: dict[tuple[str, int], str] = {}
             jobs = [(c, n) for c in vms for n in range(len(c.get("disks") or []))]
@@ -399,7 +399,7 @@ class Recovery(Restore):
                 self._restore_disks(reader, revision, index, jobs, volumes)
             except ChecksumMismatch as e:
                 raise RecoveryFailed(
-                    "validation-failed", f"{e.path} does not match the index", artifact=e.path
+                    "validation-failed", "artifact-mismatch", f"{e.path} does not match the index", artifact=e.path
                 ) from e
             self._gates("after-restore")
             network = self._network(manifest, vms, bool(gates))
@@ -467,7 +467,9 @@ class Recovery(Restore):
                 # Waldur briefly down: keep waiting at the gate.
                 logger.warning("Recovery %s: cannot read the command at gate %s; waiting", self.operation, gate["id"])
                 if isinstance(limit, int) and self.clock() - started > limit + GATE_GRACE_SECONDS:
-                    raise RecoveryFailed("input-timeout", f"gate {gate['id']} was not cleared in time") from None
+                    raise RecoveryFailed(
+                        "input-timeout", "gate-timed-out", f"gate {gate['id']} was not cleared in time", gate=gate["id"]
+                    ) from None
                 self.sleep(self.settings.gate_poll_interval)
                 continue
             if (command.get("parameters") or {}).get("abortRequested"):
@@ -482,7 +484,9 @@ class Recovery(Restore):
                 msg = f"gate {gate['id']} timed out; Waldur has failed the recovery"
                 raise Ended(msg)
             if isinstance(limit, int) and self.clock() - started > limit + GATE_GRACE_SECONDS:
-                raise RecoveryFailed("input-timeout", f"gate {gate['id']} was not cleared in time")
+                raise RecoveryFailed(
+                    "input-timeout", "gate-timed-out", f"gate {gate['id']} was not cleared in time", gate=gate["id"]
+                )
             self.sleep(self.settings.gate_poll_interval)
         logger.info("Gate %s cleared; recovery %s resumes", gate["id"], self.operation)
         self.emit("state-changed", state="RUNNING")
@@ -499,18 +503,22 @@ class Recovery(Restore):
         except Exception as e:
             if _missing(e):
                 msg = f"the store has no package revision {revision}"
-                raise Precondition(msg) from e
+                raise Precondition(msg, "package-missing") from e
             raise
         expected = (self.command.get("parameters") or {}).get("indexChecksum")
         if expected and expected.lower() != hashlib.sha256(index_bytes).hexdigest():
-            raise RecoveryFailed("validation-failed", "index.json does not match its checksum", artifact="index.json")
+            raise RecoveryFailed(
+                "validation-failed", "index-mismatch", "index.json does not match its checksum", artifact="index.json"
+            )
         index = json.loads(index_bytes)
         problem = package.identity_problem(index, self.command["infosystemId"], revision)
         if problem:
-            raise RecoveryFailed("validation-failed", problem, artifact="index.json")
+            raise RecoveryFailed("validation-failed", "index-identity-mismatch", problem, artifact="index.json")
         artifacts = index.get("artifacts") or {}
         if not all(package.is_artifact_path(p) for p in artifacts):
-            raise RecoveryFailed("validation-failed", "the index names a path outside the package", artifact="index.json")
+            raise RecoveryFailed(
+                "validation-failed", "index-mismatch", "the index names a path outside the package", artifact="index.json"
+            )
         small = sorted((p, e) for p, e in artifacts.items() if e.get("compression", "none") == "none")
         manifest: Optional[dict[str, Any]] = None
         for number, (path, entry) in enumerate(small):
@@ -527,20 +535,26 @@ class Recovery(Restore):
                 or len(data) != entry.get("sizeBytes")
                 or hashlib.sha256(data).hexdigest() != entry.get("sha256")
             ):
-                raise RecoveryFailed("validation-failed", f"{path} does not match the index", artifact=path)
+                cause = "artifact-missing" if data is None else "artifact-mismatch"
+                raise RecoveryFailed("validation-failed", cause, f"{path} does not match the index", artifact=path)
             if path == "manifest.yaml":
                 manifest = yaml.safe_load(data)
         if not isinstance(manifest, dict):
-            raise RecoveryFailed("validation-failed", "the package has no manifest", artifact="manifest.yaml")
+            raise RecoveryFailed(
+                "validation-failed", "manifest-invalid", "the package has no manifest", artifact="manifest.yaml"
+            )
         for component in self._vms(manifest):
             for number in range(len(component.get("disks") or [])):
                 path = f"snapshots/vm/{component['name']}/disk-{number}"
                 if not package.is_artifact_path(path):
                     raise RecoveryFailed(
-                        "validation-failed", "a component name is not usable in a path", artifact="manifest.yaml"
+                        "validation-failed",
+                        "manifest-invalid",
+                        "a component name is not usable in a path",
+                        artifact="manifest.yaml",
                     )
                 if path not in artifacts:
-                    raise RecoveryFailed("validation-failed", f"{path} is missing", artifact=path)
+                    raise RecoveryFailed("validation-failed", "artifact-missing", f"{path} is missing", artifact=path)
         return index, manifest
 
     def _verify_disks(self, reader: package.PackageReader, revision: str, index: dict[str, Any]) -> None:
@@ -566,7 +580,9 @@ class Recovery(Restore):
                 for _ in verified(reader.chunks(revision, path), path, entry, on_chunk):
                     pass
             except ChecksumMismatch as e:
-                raise RecoveryFailed("validation-failed", f"{path} does not match the index", artifact=path) from e
+                raise RecoveryFailed(
+                    "validation-failed", "artifact-mismatch", f"{path} does not match the index", artifact=path
+                ) from e
 
     # --- networks and security groups ----------------------------------
 
@@ -617,7 +633,7 @@ class Recovery(Restore):
                 cidr = (wanted.get("subnet") if isinstance(wanted, dict) else None) or source
                 if not cidr:
                     msg = f"the network {name} has no captured CIDR and the profile maps none"
-                    raise Precondition(msg)
+                    raise Precondition(msg, "schema-invalid")
                 gateway = (declared.get(name) or {}).get("gateway")
                 if not _in(gateway, cidr):
                     gateway = str(next(iter(ipaddress.ip_network(cidr, strict=False).hosts())))
@@ -772,7 +788,10 @@ class Recovery(Restore):
                 )
             for name, (verdict, why) in self._wait_booted(made).items():
                 if verdict == FAILED:
-                    raise RecoveryFailed("internal-error", f"{name} did not boot ({why})", component=name)
+                    cause = {"not-active": "boot-timeout", "boot-failed": "boot-failed"}.get(str(why), "cloud-api-error")
+                    raise RecoveryFailed(
+                        "internal-error", cause, f"{name} did not boot ({why})", component=name, resource="compute"
+                    )
                 if verdict is None:
                     logger.info("%s gave no boot marker (%s); its startup gates decide", name, why)
             servers.update(made)
@@ -831,9 +850,11 @@ class Recovery(Restore):
             if self.box.server_status(self.probe) == "ERROR":
                 row = next(iter(pending.values()))
                 raise RecoveryFailed(
-                    "precondition-failed",
+                    "internal-error",
+                    "guest-unreachable",
                     f"the probe failed; the startup gate {row['edge']} cannot be checked",
                     component=row["dependent"],
+                    gate=row["target"],
                 )
             results, _, _ = read_probe(self.box.console(self.probe))
             for i in list(pending):
@@ -852,9 +873,11 @@ class Recovery(Restore):
                     found = results.get(row["i"]) or {}
                     raise RecoveryFailed(
                         "precondition-failed",
+                        "startup-gate-failed",
                         f"the startup gate {row['edge']} did not pass in {row['timeout']}s "
                         f"({found.get('out') or 'no answer yet'})",
                         component=row["dependent"],
+                        gate=row["target"],
                     )
             if pending:
                 self.sleep(POLL_SECONDS)

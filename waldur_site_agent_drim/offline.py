@@ -40,7 +40,7 @@ from typing import Any, Callable, Iterator, Optional
 import yaml
 
 from waldur_site_agent_drim import config as config_module
-from waldur_site_agent_drim import package, recover, sandbox, signing, validate
+from waldur_site_agent_drim import failures, package, recover, sandbox, signing, validate
 from waldur_site_agent_drim.api import PROTOCOL_VERSION
 from waldur_site_agent_drim.backup import Aborted, Precondition
 
@@ -817,7 +817,8 @@ class Offline:
             verify_first=verify_first,
         )
         started_at, t0 = now(), time.monotonic()
-        outcome, reason, recovered = "completed", None, None
+        outcome: dict[str, Any] = {"status": "completed"}
+        recovered = None
         previous = None
         try:
             previous = signal.signal(signal.SIGINT, on_interrupt)
@@ -829,24 +830,17 @@ class Offline:
             emitter("started", stage="restore")
             recovered = recovery.run()
             emitter("completed")
-        except Aborted:
-            outcome, reason = "aborted", "aborted"
-            emitter("aborted")
-        except KeyboardInterrupt:
-            outcome, reason = "aborted", "interrupted"
-        except recover.RecoveryFailed as e:
-            outcome, reason = "failed", e.reason
-            warnings.append(str(e))
-            emitter("failed", reasonCode=e.reason, **({"detail": e.detail} if e.detail else {}))
-        except (Precondition, LookupError) as e:
-            outcome, reason = "failed", "precondition-failed"
-            warnings.append(str(e))
-            emitter("failed", reasonCode="precondition-failed")
+        except (Aborted, KeyboardInterrupt):
+            incident = failures.incident(run)
+            logger.error("Offline recovery %s aborted by the operator, incident %s", run, incident)
+            detail = {"cause": "operator-abort", "incident": incident}
+            outcome = {"status": "aborted", "reasonCode": "aborted", **detail, "detail": detail}
+            emitter("aborted", detail=detail)
         except Exception as e:
-            logger.exception("Offline recovery %s failed", run)
-            outcome, reason = "failed", "internal-error"
-            warnings.append(f"{type(e).__name__}: {e}")
-            emitter("failed", reasonCode="internal-error")
+            reason, detail = failures.report(e, run, "recover", logger)
+            outcome = {"status": "failed", "reasonCode": reason, "cause": detail["cause"],
+                       "incident": detail["incident"], "detail": detail}
+            emitter("failed", reasonCode=reason, detail=detail)
         finally:
             if previous is not None:
                 signal.signal(signal.SIGINT, previous)
@@ -864,7 +858,6 @@ class Offline:
                       for g in gate_list],
             "gatesMode": gates_mode,
             "outcome": outcome,
-            "reason": reason,
             "recovered": recovered,
             "startedAt": started_at,
             "finishedAt": now(),
@@ -874,13 +867,16 @@ class Offline:
             "signature": {"algorithm": signing.ALGORITHM, "publicKeyFingerprint": signer.fingerprint()},
         }
         self._write_report(reader, revision, run, report, emitter, signer, log_dir)
-        self.say(f"Recovery {run}: {outcome}" + (f" ({reason})" if reason else ""))
+        self.say(
+            f"Recovery {run}: {outcome['status']}"
+            + (f" ({outcome['cause']}, incident {outcome['incident']})" if outcome.get("cause") else "")
+        )
         for warning in warnings:
             self.say(f"WARNING: {warning}")
-        if outcome == "failed" and recovery.clone_started is None:
+        if outcome["status"] == "failed" and recovery.clone_started is None:
             # Caught before anything was made: refused, as a bad anchor is.
             return EXIT_REFUSED
-        return {"completed": EXIT_OK, "aborted": EXIT_ABORTED}.get(outcome, EXIT_FAILED)
+        return {"completed": EXIT_OK, "aborted": EXIT_ABORTED}.get(outcome["status"], EXIT_FAILED)
 
     def _ask_name(self, prompt: str) -> str:
         while True:
@@ -964,8 +960,9 @@ class Offline:
                 row = {
                     "run": report["run"],
                     "revision": revision,
-                    "outcome": body.get("outcome"),
-                    "reason": body.get("reason"),
+                    "outcome": (body.get("outcome") or {}).get("status"),
+                    "cause": (body.get("outcome") or {}).get("cause"),
+                    "incident": (body.get("outcome") or {}).get("incident"),
                     "target": (body.get("target") or {}).get("profile"),
                     "trust": (body.get("trust") or {}).get("anchor"),
                     "startedAt": body.get("startedAt"),
