@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import logging.handlers
 import sys
 import time
 from importlib.metadata import PackageNotFoundError, version
@@ -340,6 +341,36 @@ class Agent:
             time.sleep(self.config.poll_interval)
 
 
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+
+
+def setup_logging(config: config_module.AgentConfig) -> None:
+    """Log to stderr and, with ``log_file``, to a rotated file that a
+    restart appends to instead of truncating."""
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    formatter = logging.Formatter(LOG_FORMAT)
+    for handler in list(root.handlers):
+        if getattr(handler, "_drim", False):
+            root.removeHandler(handler)
+            handler.close()
+    handlers: list[logging.Handler] = [logging.StreamHandler()]
+    if config.log_file:
+        handlers.append(
+            logging.handlers.RotatingFileHandler(
+                config.log_file,
+                mode="a",
+                maxBytes=config.log_max_bytes,
+                backupCount=config.log_backups,
+                encoding="utf-8",
+            )
+        )
+    for handler in handlers:
+        handler.setFormatter(formatter)
+        handler._drim = True  # type: ignore[attr-defined]
+        root.addHandler(handler)
+
+
 def print_fingerprint(config: config_module.AgentConfig) -> int:
     """Print the signing key's fingerprint and public key; 2 without a usable key."""
     if not config.signing_key_path:
@@ -374,10 +405,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
     if not args.config:
         parser.error("the configuration (-c) is required")
-    logging.basicConfig(
-        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-    )
     config = config_module.load(args.config)
+    setup_logging(config)
     if args.command == "offline":
         # Break-glass: the package store only; no Waldur client is made.
         return offline.main(args, config)

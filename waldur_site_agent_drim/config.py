@@ -198,6 +198,12 @@ class AgentConfig(BaseModel):
     # Without it validations are refused: an unsigned report is no evidence.
     signing_key_path: Optional[str] = None
     offline: OfflineConfig = OfflineConfig()
+    # The agent's own log file, appended to across restarts and rotated at
+    # log_max_bytes, keeping log_backups old files. Without it the log goes
+    # to stderr only (redirect with >>, not >, to keep it across restarts).
+    log_file: Optional[str] = None
+    log_max_bytes: int = Field(default=50 * 1024 * 1024, ge=1024)
+    log_backups: int = Field(default=5, ge=0)
 
     def store_for(self, store: dict) -> StoreConfig:
         """The configured credentials for a command's store."""

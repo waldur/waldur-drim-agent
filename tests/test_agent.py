@@ -631,3 +631,31 @@ def test_a_backup_carries_on_when_its_abort_check_cannot_reach_waldur(setup):
     waldur.command = flaky
     agent.poll()
     assert events(waldur)[-1] == "completed"
+
+
+def test_the_log_file_survives_a_restart_and_rotates(tmp_path):
+    import logging
+
+    log = tmp_path / "agent.log"
+    config = AgentConfig(
+        waldur_api_url="http://w/", waldur_api_token="t", stores=[],
+        log_file=str(log), log_max_bytes=2048, log_backups=2,
+    )
+    root = logging.getLogger()
+    before = list(root.handlers)
+    try:
+        agent_module.setup_logging(config)
+        logging.getLogger("waldur_site_agent_drim").info("before the restart")
+        agent_module.setup_logging(config)  # a restart
+        logging.getLogger("waldur_site_agent_drim").info("after the restart")
+        text = log.read_text()
+        assert "before the restart" in text and "after the restart" in text
+        for n in range(100):
+            logging.getLogger("waldur_site_agent_drim").info("line %d %s", n, "x" * 40)
+        assert (tmp_path / "agent.log.1").exists()
+        assert not (tmp_path / "agent.log.3").exists()
+    finally:
+        for handler in list(root.handlers):
+            if handler not in before:
+                root.removeHandler(handler)
+                handler.close()

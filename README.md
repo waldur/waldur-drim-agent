@@ -691,3 +691,23 @@ summary Waldur would import once it is back.
 waldur_site_drim_agent -c drim-agent.yaml          # poll every poll_interval
 waldur_site_drim_agent -c drim-agent.yaml --once   # one poll, then exit
 ```
+
+### Logs
+
+Set `log_file` to keep the agent's log across restarts: it is appended to,
+never truncated, and rotated at `log_max_bytes` (default 50 MiB), keeping
+`log_backups` (default 5) older files.
+
+```yaml
+log_file: /var/log/drim-agent/agent.log
+log_max_bytes: 52428800
+log_backups: 5
+```
+
+The log also goes to stderr. When the agent runs under `nohup` without
+`log_file`, redirect with `>>`, not `>`: `>` truncates the previous log on
+every restart, losing what an interrupted operation wrote.
+
+```bash
+nohup waldur_site_drim_agent -c drim-agent.yaml >> agent.log 2>&1 &
+```
