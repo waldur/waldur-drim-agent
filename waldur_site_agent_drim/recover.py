@@ -45,6 +45,7 @@ import ipaddress
 import json
 import logging
 import math
+import shlex
 import time
 from typing import Any, Callable, Optional
 
@@ -58,8 +59,10 @@ from waldur_site_agent_drim.validate import (
     SAFE_PATH,
     ChecksumMismatch,
     Restore,
+    _literal,
     _missing,
     allocation_pools,
+    http_url,
     parse_target,
     probe_user_data,
     read_probe,
@@ -247,7 +250,8 @@ def gate_script(check: str, host: str, port: int, path: str) -> str:
     """One attempt; prints ``open`` when the target is ready."""
     if check == "http":
         return (
-            f"s=$(curl -s -o /dev/null -m 10 -w '%{{http_code}}' 'http://{host}:{port}{path}')\n"
+            f"u={shlex.quote(http_url(host, port, path))}\n"
+            """s=$(curl -s -o /dev/null -m 10 -w '%{http_code}' "$u")\n"""
             'case "$s" in 2??|3??) echo open;; *) echo "http-$s";; esac\n'
         )
     return tcp_script(host, port, 1)
@@ -650,7 +654,7 @@ class Recovery(Restore):
             if source in level_of and level_of[source] < level_of[gate["dependent"]]:
                 shared = [n for n in addresses[source] if n in target]
                 if shared:
-                    host = addresses[source][shared[0]]
+                    host = _literal(addresses[source][shared[0]])
                     target_ip = target[shared[0]]
                     key_holders.add(source)
             if host is None and source != CONTROL:

@@ -291,7 +291,7 @@ def test_a_recovery_waits_at_its_gates_and_hands_the_system_over(setup):
     # The startup gate is checked from the probe itself, for the database's port.
     plan = plan_of(box.servers[probe[0]]["user_data"])
     assert [(r["target"], r["port"], r["host"]) for r in plan["rows"]] == [("db-1", 5432, None)]
-    assert "/10.90.0.150/5432" in plan["rows"][0]["script"]
+    assert "h=10.90.0.150; p=5432\n" in plan["rows"][0]["script"]
     # No key goes into a recovered guest when every gate is checked from the probe.
     assert all(s["key_name"] is None for s in box.servers.values() if not s["user_data"])
     assert box.servers[servers["db-1"]]["name"] == "db-1"

@@ -40,6 +40,7 @@ import json
 import logging
 import math
 import re
+import shlex
 import threading
 import time
 import zlib
@@ -340,12 +341,34 @@ def ssh_keypair() -> tuple[str, str]:
     return private, public + " drim-validation"
 
 
+def _literal(host: str) -> str:
+    """``host`` if it is a plain IP literal (no scope id), else ValueError."""
+    address = _address(host)
+    if address is None:
+        msg = f"not an IP address: {host!r}"
+        raise ValueError(msg)
+    return address
+
+
+def _port(port: Any) -> int:
+    value = int(port)
+    if not 0 < value < 65536:  # noqa: PLR2004
+        msg = f"not a port: {port!r}"
+        raise ValueError(msg)
+    return value
+
+
 def tcp_script(host: str, port: int, attempts: int) -> str:
-    """Prints open, refused, timeout or unreachable for one tcp connect."""
+    """Prints open, refused, timeout or unreachable for one tcp connect.
+
+    The address and port are checked and passed to the inner shell as
+    arguments, never spliced into its command string.
+    """
     return (
+        f"h={shlex.quote(_literal(host))}; p={_port(port)}\n"
         "r=unreachable\n"
-        f"for n in $(seq {attempts}); do\n"
-        f"  o=$(timeout 5 bash -c 'exec 3<>/dev/tcp/{host}/{port}' 2>&1); c=$?\n"
+        f"for n in $(seq {int(attempts)}); do\n"
+        """  o=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$h" "$p" 2>&1); c=$?\n"""
         '  if [ $c -eq 0 ]; then echo open; exit 0; fi\n'
         '  case "$o" in *refused*) r=refused;; *) [ $c -eq 124 ] && [ $r != refused ] && r=timeout;; esac\n'
         "  sleep 2\n"
@@ -354,12 +377,24 @@ def tcp_script(host: str, port: int, attempts: int) -> str:
     )
 
 
+def http_url(host: str, port: int, path: str) -> str:
+    """``http://host:port/path``, every part checked."""
+    if not SAFE_PATH.match(path):
+        msg = f"not a safe path: {path!r}"
+        raise ValueError(msg)
+    address = _literal(host)
+    if ":" in address:
+        address = f"[{address}]"
+    return f"http://{address}:{_port(port)}{path}"
+
+
 def http_script(host: str, port: int, path: str, status: int, attempts: int) -> str:
     """Prints the HTTP status (000 for none) and curl's exit code."""
     return (
-        f"for n in $(seq {attempts}); do\n"
-        f"  s=$(curl -s -o /dev/null -m 10 -w '%{{http_code}}' 'http://{host}:{port}{path}'); c=$?\n"
-        f'  [ "$s" = "{status}" ] && break\n'
+        f"u={shlex.quote(http_url(host, port, path))}\n"
+        f"for n in $(seq {int(attempts)}); do\n"
+        """  s=$(curl -s -o /dev/null -m 10 -w '%{http_code}' "$u"); c=$?\n"""
+        f'  [ "$s" = "{int(status)}" ] && break\n'
         "  sleep 3\n"
         "done\n"
         'echo "$s $c"\n'
@@ -368,13 +403,20 @@ def http_script(host: str, port: int, path: str, status: int, attempts: int) -> 
 
 def isolation_script(addresses: list[str], endpoints: list[str]) -> str:
     """Prints ``leaks=N``: how many of these answered at all."""
-    pings = " ".join(addresses)
-    tcps = " ".join(endpoints)
+    pings = " ".join(shlex.quote(_literal(a)) for a in addresses)
+    checked = []
+    for endpoint in endpoints:
+        valid = _endpoint(endpoint)
+        if valid is None:
+            msg = f"not an endpoint: {endpoint!r}"
+            raise ValueError(msg)
+        checked.append(shlex.quote(valid))
+    tcps = " ".join(checked)
     return (
         "leaks=0\n"
         f"for a in {pings}; do ping -c1 -W2 \"$a\" >/dev/null 2>&1 && leaks=$((leaks+1)); done\n"
         f"for e in {tcps}; do\n"
-        '  o=$(timeout 5 bash -c "exec 3<>/dev/tcp/${e%:*}/${e##*:}" 2>&1); c=$?\n'
+        """  o=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "${e%:*}" "${e##*:}" 2>&1); c=$?\n"""
         '  if [ $c -eq 0 ]; then leaks=$((leaks+1)); else case "$o" in *refused*) leaks=$((leaks+1));; esac; fi\n'
         "done\n"
         "echo leaks=$leaks\n"
@@ -404,16 +446,22 @@ def disk_sizes(text: str) -> list[int]:
 
 
 def _address(value: Any) -> Optional[str]:
+    """A plain IPv4 or IPv6 literal, normalized; None for anything else,
+    including an address with a scope id (``fe80::1%eth0``)."""
+    text = str(value)
+    if "%" in text or not re.match(r"^[0-9A-Fa-f.:]+$", text):
+        return None
     try:
-        return str(ipaddress.ip_address(str(value)))
+        return str(ipaddress.ip_address(text))
     except ValueError:
         return None
 
 
 def _endpoint(value: str) -> Optional[str]:
     host, _, port = str(value).rpartition(":")
-    if _address(host) and port.isdigit():
-        return f"{host}:{port}"
+    address = _address(host.strip("[]"))
+    if address and port.isdigit() and 0 < int(port) < 65536:  # noqa: PLR2004
+        return f"{address}:{int(port)}"
     return None
 
 
@@ -1246,7 +1294,7 @@ class Validation(Restore):
         settings = self.settings
         names = [c["name"] for c in vms]
         addresses: dict[str, dict[str, str]] = network["addresses"]
-        hosts = {n: next(iter(addresses[n].values())) for n in names}
+        hosts = {n: _literal(next(iter(addresses[n].values()))) for n in names}
         meta: dict[int, dict[str, Any]] = {}
         access: list[dict[str, Any]] = []
         phases: list[list[dict[str, Any]]] = [[], []]

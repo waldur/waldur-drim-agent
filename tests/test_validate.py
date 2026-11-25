@@ -273,7 +273,7 @@ class FakeSandbox:
                 f"LISTEN 0 128 0.0.0.0:{p} 0.0.0.0:*" for p in sorted(self.listening.get(component, ())))}
         if kind == "tcp":
             target = next(
-                (c for c, ports in self.listening.items() if row["port"] in ports and f"/{row['port']}'" in row["script"]),
+                (c for c, ports in self.listening.items() if row["port"] in ports and f"p={row['port']}\n" in row["script"]),
                 None,
             )
             if row["expect"] == "blocked":
@@ -796,3 +796,65 @@ def test_an_upload_that_keeps_breaking_off_fails_the_run_and_tears_down(setup, m
     assert waldur.events[-1]["event"] == "failed"
     box = boxes[-1]
     assert sorted(box.deleted) == sorted(box.made)
+
+
+HOSTILE = ("reboot", "$(id)", "`id`", ";id", "|id", "&&id")
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["fe80::1%eth0", "fe80::1%$(id)", "1.2.3.4;id", " 1.2.3.4", "1.2.3.4\nid", "-oProxyCommand=id", "::ffff:1.2.3.4%x"],
+)
+def test_only_plain_ip_literals_count_as_addresses(value):
+    assert validate._address(value) is None
+    with pytest.raises(ValueError):
+        validate.tcp_script(value, 22, 1)
+
+
+def test_script_builders_refuse_hostile_ports_and_paths():
+    with pytest.raises(ValueError):
+        validate.tcp_script("10.0.0.1", "22;id", 1)
+    with pytest.raises(ValueError):
+        validate.http_script("10.0.0.1", 80, "/x';id;'", 200, 1)
+    with pytest.raises(ValueError):
+        validate.isolation_script(["10.0.0.1"], ["10.0.0.1:53;id"])
+    assert "[fe80::1]" in validate.http_script("fe80::1", 80, "/", 200, 1)
+
+
+def test_hostile_manifest_values_never_reach_a_script(setup):
+    import subprocess
+
+    import time
+
+    make, s3, boxes, _, config = setup
+    config.validation.isolation_targets = ["1.1.1.1:443", "8.8.8.8:53;reboot", "$(id):1"]
+
+    def hostile(command):
+        for component in command["manifest"]["spec"]["components"]:
+            topology = component["topology"]
+            topology["interfaces"][0]["floatingIps"] = ["1.2.3.4;reboot", "fe80::1%`id`", "192.0.2.7"]
+            topology["networks"][0]["gateway"] = "10.90.0.1$(id)"
+        levels = command["manifest"]["spec"]["validation"]["levels"]
+        levels[2]["checks"].append({"type": "tcp", "from": "web-1", "target": "db-1:5432;id", "expect": "reachable"})
+        levels[3]["checks"].append({"type": "http", "target": "web-1:80/x';reboot;'", "expectStatus": 200})
+        return command
+
+    time.sleep(1.1)  # a newer revision than the fixture's
+    backup = FakeWaldur([{"uuid": TASK, "state": "PENDING", "last_seq": -1}], hostile(command("backup", TASK)))
+    agent_module.Agent(config, backup, FakeCloud, lambda *a: s3).poll()
+    assert backup.events[-1]["event"] == "completed"
+    agent, waldur = make()
+    waldur._command = hostile(waldur._command)
+    agent.poll()
+    assert waldur.events[-1]["event"] == "completed"
+    probe = [s for s in boxes[-1].servers.values() if s["user_data"]][0]
+    plan = plan_of(probe["user_data"])
+    scripts = [r["script"] for r in plan["access"] + plan["phases"][0] + plan["phases"][1]]
+    isolation = [s for s in scripts if "leaks" in s][0]
+    assert "for a in 192.0.2.7; do" in isolation  # the plain one stays
+    for script in scripts:
+        if "pg_isready" in script:  # the policy's own script check
+            continue
+        for bad in HOSTILE:
+            assert bad not in script, (bad, script)
+        assert subprocess.run(["bash", "-n"], input=script.encode(), check=False).returncode == 0
