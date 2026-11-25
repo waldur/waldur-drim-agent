@@ -207,6 +207,49 @@ def boot_batches(manifest: dict[str, Any], vms: list[dict[str, Any]]) -> list[li
     ]
 
 
+APPLICATION_ROLES = ("web", "application")
+
+
+def boot_phases(
+    manifest: dict[str, Any], vms: list[dict[str, Any]], batches: list[list[str]]
+) -> tuple[list[list[str]], Optional[int]]:
+    """The batches in the order they boot, and where the application phase
+    starts (§9.6): first every component that is not web or application and
+    whose dependency closure holds none, then the web and application
+    components and everything depending on them. Without any role, the
+    batches as they are and None: the gates open after everything booted."""
+    roles = {c["name"]: c.get("role") for c in vms}
+    if not any(roles.values()):
+        return batches, None
+    names = set(roles)
+    edges: dict[str, set[str]] = {name: set() for name in names}
+    for row in (manifest.get("spec") or {}).get("relationships") or []:
+        if row.get("type") == "depends-on" and row.get("from") in names and row.get("to") in names:
+            edges[row["from"]].add(row["to"])
+
+    def closure(name: str) -> set[str]:
+        seen: set[str] = set()
+        todo = [name]
+        while todo:
+            for target in edges[todo.pop()]:
+                if target not in seen:
+                    seen.add(target)
+                    todo.append(target)
+        return seen
+
+    early = {
+        name
+        for name in names
+        if roles[name] not in APPLICATION_ROLES
+        and not any(roles[d] in APPLICATION_ROLES for d in closure(name))
+    }
+    first = [[n for n in batch if n in early] for batch in batches]
+    second = [[n for n in batch if n not in early] for batch in batches]
+    first = [b for b in first if b]
+    second = [b for b in second if b]
+    return first + second, len(first)
+
+
 def startup_gates(manifest: dict[str, Any], vms: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The startup gates on the ``depends-on`` edges between restored VMs."""
     names = {c["name"] for c in vms}
@@ -305,6 +348,7 @@ class Recovery(Restore):
         # Made for the run only; deleted at hand-over.
         self.temporary: dict[str, list[str]] = {kind: [] for kind in sandbox.KINDS}
         self.handed_over = False
+        self.warnings: list[str] = []
         # Images kept as the bases of cloned volumes, by name.
         self.bases: list[dict[str, Any]] = []
         self.group_fidelity: list[dict[str, Any]] = []
@@ -375,7 +419,13 @@ class Recovery(Restore):
         if not vms:
             msg = "the package holds no VM to recover"
             raise Precondition(msg, "schema-invalid")
-        batches = boot_batches(manifest, vms)
+        batches, split = boot_phases(manifest, vms, boot_batches(manifest, vms))
+        if split is None:
+            warning = (
+                "manifest has no component roles; before-applications gates opened after every component booted"
+            )
+            logger.warning("Recovery %s: %s", self.operation, warning)
+            self.warnings.append(warning)
         gates = startup_gates(manifest, vms)
         level = {name: number for number, batch in enumerate(batches) for name in batch}
         for row in gates:
@@ -403,8 +453,9 @@ class Recovery(Restore):
                 ) from e
             self._gates("after-restore")
             network = self._network(manifest, vms, bool(gates))
-            servers = self._boot(vms, batches, volumes, network, gates)
-            self._gates("before-applications")
+            servers = self._boot(vms, batches, volumes, network, gates, split)
+            if split is None:
+                self._gates("before-applications")
             self._gates("before-handover")
             self._handover(network)
         except BaseException as e:
@@ -419,6 +470,7 @@ class Recovery(Restore):
             "addressesPreserved": sum(1 for v in network["preserved"].values() if v),
             "securityGroups": self.group_fidelity,
             "baseImages": self.bases,
+            "warnings": self.warnings,
         }
         self._progress("restore", 99, step="finalizing", itemsDone=len(servers), itemsTotal=len(vms))
         return summary
@@ -716,8 +768,11 @@ class Recovery(Restore):
         volumes: dict[tuple[str, int], str],
         network: dict[str, Any],
         gates: list[dict[str, Any]],
+        split: Optional[int] = None,
     ) -> dict[str, str]:
-        """Boot batch by batch; before each, wait for the gates on its edges."""
+        """Boot batch by batch; before each, wait for the startup gates on its
+        edges. Before batch ``split`` (the first of the application phase),
+        stop at the ``before-applications`` gates (§9.6)."""
         level_of = {name: number for number, batch in enumerate(batches) for name in batch}
         components = {c["name"]: c for c in vms}
         addresses = network["addresses"]
@@ -768,10 +823,20 @@ class Recovery(Restore):
         servers: dict[str, str] = {}
         total = len(vms) or 1
         for number, batch in enumerate(batches):
+            if number == split:
+                self._gates("before-applications")
             self.check_abort()
             waiting = [row for row in rows if row["dependent"] in batch]
             if waiting:
                 self._wait_startup(waiting)
+            self._progress(
+                "restore",
+                60 + int(25 * len(servers) / total),
+                step="booting",
+                component=batch[0],
+                itemsDone=len(servers),
+                itemsTotal=total,
+            )
             made = {}
             for name in batch:
                 component = components[name]
@@ -799,6 +864,8 @@ class Recovery(Restore):
                 "restore", 60 + int(25 * len(servers) / total), itemsDone=len(servers), itemsTotal=total
             )
             logger.info("Recovery %s: level %d of %d up", self.operation, number + 1, len(batches))
+        if split is not None and split >= len(batches):
+            self._gates("before-applications")
         return servers
 
     def _start_probe(
@@ -864,6 +931,7 @@ class Recovery(Restore):
                 self._progress(
                     "verify",
                     self._percent,
+                    step="waiting",
                     component=next(iter(pending.values()))["dependent"],
                     itemsDone=len(rows) - len(pending),
                     itemsTotal=len(rows),

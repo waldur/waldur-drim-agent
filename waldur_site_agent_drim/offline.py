@@ -844,6 +844,7 @@ class Offline:
         finally:
             if previous is not None:
                 signal.signal(signal.SIGINT, previous)
+        warnings.extend(recovery.warnings)
         report = {
             "kind": REPORT_KIND,
             "reportVersion": "1",

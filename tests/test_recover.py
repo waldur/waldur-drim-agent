@@ -330,7 +330,9 @@ def test_events_carry_no_ids_or_addresses(setup):
             assert set(event.get("detail", {})) <= {
                 "component", "artifact", "step", "bytesDone", "bytesTotal", "itemsDone", "itemsTotal",
             }
-            assert event.get("detail", {}).get("step", "reading") in ("preparing", "reading", "stored", "finalizing")
+            assert event.get("detail", {}).get("step", "reading") in (
+                "preparing", "reading", "stored", "finalizing", "booting", "waiting",
+            )
         if event["event"] == "state-changed":
             assert set(event) - {"protocolVersion", "taskId", "seq", "event", "emittedAt"} <= {
                 "state", "instructionsRef",
@@ -732,3 +734,129 @@ def test_a_server_that_never_becomes_active_is_a_boot_timeout(setup, monkeypatch
     assert event["reasonCode"] == "internal-error"
     assert refs(event) == {"cause": "boot-timeout", "component": "db-1", "resource": "compute"}
     assert sorted(boxes[0].deleted) == sorted(boxes[0].made)
+
+
+def lab_shape(jump=False, roles=True):
+    """The lab's three-tier system: db, app, web and a bastion over all three."""
+    from .test_validate import vm
+
+    components = [
+        vm("db", 10, ["vol-db"], "10.90.0.10", "db-tier"),
+        vm("app", 20, ["vol-app"], "10.90.0.20", "web-tier"),
+        vm("web", 30, ["vol-web"], "10.90.0.30", "web-tier"),
+        vm("bastion", 40, ["vol-bastion"], "10.90.0.40", "web-tier"),
+    ]
+    role = {"db": "database", "app": "application", "web": "web", "bastion": "access"}
+    relationships = [
+        {"from": "app", "to": "db", "type": "depends-on",
+         "startupGate": {"check": "tcp", "from": "dr-service", "target": "db:5432", "timeoutSeconds": 600}},
+        {"from": "web", "to": "app", "type": "depends-on"},
+        {"from": "bastion", "to": "app", "type": "depends-on"},
+        {"from": "bastion", "to": "web", "type": "depends-on"},
+        {"from": "bastion", "to": "db", "type": "depends-on"},
+    ]
+    if jump:
+        components.append(vm("jump", 50, ["vol-jump"], "10.90.0.50", "web-tier"))
+        role["jump"] = "access"
+        relationships.append({"from": "jump", "to": "db", "type": "depends-on"})
+    for component in components:
+        if roles:
+            component["role"] = role[component["name"]]
+        component["topology"]["networks"][0]["gateway"] = "10.90.0.1"
+    found = manifest()
+    found["spec"]["components"] = components
+    found["spec"]["relationships"] = relationships
+    found["metadata"]["id"] = "sys"
+    return found
+
+
+def back_up(config, s3, found):
+    import time
+
+    time.sleep(1.1)  # a newer revision than the fixture's
+    cmd = command("backup", BACKUP_TASK)
+    cmd["manifest"] = found
+    backup = FakeWaldur([{"uuid": BACKUP_TASK, "state": "PENDING", "last_seq": -1}], cmd)
+    agent_module.Agent(config, backup, FakeCloud, lambda *a: s3).poll()
+    assert backup.events[-1]["event"] == "completed", backup.events[-1]
+    return backup.events[-2]["revision"]
+
+
+def timeline_of(make, revision, gates):
+    timeline = []
+
+    def configure(box):
+        box.open_targets = {("db", 5432)}
+        create = box.create_server
+
+        def create_server(name, *args, **kwargs):
+            if not kwargs.get("user_data"):
+                timeline.append(name)
+            return create(name, *args, **kwargs)
+
+        box.create_server = create_server
+
+    agent, waldur = make(gates=gates, configure=configure)
+    waldur._command["parameters"] = {"revision": revision, "profile": "dr-site"}
+    post = waldur.post_event
+
+    def post_event(uuid, payload):
+        if payload["event"] == "state-changed":
+            timeline.append(payload["state"])
+        return post(uuid, payload)
+
+    waldur.post_event = post_event
+    return agent, waldur, timeline
+
+
+def test_before_applications_falls_after_the_database_and_before_the_application_tier(setup, caplog):
+    make, boxes, config, _ = setup
+    agent, _ = make(gates=[])
+    revision = back_up(config, agent.s3_factory(), lab_shape())
+    gates = [gate(AFTER_RESTORE, "before-applications", "manual", timeoutSeconds=600)]
+    agent, waldur, timeline = timeline_of(make, revision, gates)
+    agent.poll()
+    assert names(waldur)[-1] == "completed"
+    assert timeline == ["db", "WAITING_INPUT", "RUNNING", "app", "web", "bastion"]
+    steps = {e["detail"].get("step") for e in waldur.events if e["event"] == "progress" and "detail" in e}
+    assert "booting" in steps
+    assert "manifest has no component roles" not in caplog.text
+
+
+def test_an_access_component_needing_only_the_database_boots_before_the_gate(setup):
+    make, boxes, config, _ = setup
+    agent, _ = make(gates=[])
+    revision = back_up(config, agent.s3_factory(), lab_shape(jump=True))
+    gates = [gate(AFTER_RESTORE, "before-applications", "approval", approvalsRequired=1)]
+    agent, waldur, timeline = timeline_of(make, revision, gates)
+    agent.poll()
+    assert names(waldur)[-1] == "completed"
+    assert timeline == ["db", "jump", "WAITING_INPUT", "RUNNING", "app", "web", "bastion"]
+
+
+def test_without_roles_the_gate_opens_after_everything_booted_and_says_so(setup, caplog):
+    import logging
+
+    make, boxes, config, _ = setup
+    agent, _ = make(gates=[])
+    revision = back_up(config, agent.s3_factory(), lab_shape(roles=False))
+    gates = [gate(AFTER_RESTORE, "before-applications", "manual")]
+    agent, waldur, timeline = timeline_of(make, revision, gates)
+    with caplog.at_level(logging.INFO):
+        agent.poll()
+    assert names(waldur)[-1] == "completed"
+    assert timeline == ["db", "app", "web", "bastion", "WAITING_INPUT", "RUNNING"]
+    message = "manifest has no component roles; before-applications gates opened after every component booted"
+    assert message in caplog.text
+    done = [r.getMessage() for r in caplog.records if "completed: recovered" in r.getMessage()][0]
+    assert message in done
+
+
+def test_boot_phases_split_by_role_and_dependency_closure():
+    found = lab_shape(jump=True)
+    vms = found["spec"]["components"]
+    batches, split = recover.boot_phases(found, vms, recover.boot_batches(found, vms))
+    assert batches[:split] == [["db"], ["jump"]]
+    assert batches[split:] == [["app"], ["web"], ["bastion"]]
+    plain = lab_shape(roles=False)
+    assert recover.boot_phases(plain, plain["spec"]["components"], [["db"]]) == ([["db"]], None)

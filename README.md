@@ -481,9 +481,28 @@ agent's OpenStack account needs a role in the target project (or use
    the recovery with `precondition-failed`, the dependent component in the
    detail, and the dependent is never created (§6.4). `check: none` is
    logged and not waited for; a `script` gate is refused up front.
-7. **Gates `before-applications`, then `before-handover`.** The agent does
-   not run the application checks of a recovery: the `before-applications`
-   gate is where people run or confirm them.
+7. **Gates `before-applications` fall between two boot phases** (§9.6),
+   decided by each component's `role` (`web`, `application`, `database`,
+   `storage`, `access`, `infrastructure`, `other`):
+   1. first every component that is not `web` or `application` and whose
+      dependency closure (everything it depends on, transitively) holds
+      none: the databases, storage, a bastion over the database only;
+   2. then the `before-applications` gates: a vault to unseal, a database
+      to check, before anything connects to it;
+   3. then the `web` and `application` components and everything that
+      depends on them (a bastion over the web tier).
+
+   Dependency order and startup gates hold within and across the phases: a
+   startup gate from an application component to a database still holds
+   the application until the database answers. Progress events say
+   `step: booting` while a level boots and `step: waiting` while a startup
+   gate waits. A manifest without any roles boots everything first and
+   opens the `before-applications` gates after the last component booted;
+   the agent logs a warning and the recovery's summary (and an offline
+   report) records "manifest has no component roles; before-applications
+   gates opened after every component booted". The agent does not run the
+   application checks of a recovery: the `before-applications` gate is
+   where people run or confirm them. Then the `before-handover` gates.
 8. **Hand-over.** The probe, its ports, the admit/control groups (taken off
    the recovered ports first), the run's key and the images are deleted.
    The recovered servers, volumes, ports, networks, router and security

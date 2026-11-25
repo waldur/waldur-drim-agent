@@ -528,3 +528,40 @@ def test_ctrl_c_is_an_operator_abort(lab):
     assert recover(tools[0], stored, gates_mode="skip") == offline.EXIT_ABORTED
     report, _ = report_of(s3, stored)
     assert report["outcome"]["cause"] == "operator-abort" and report["outcome"]["incident"]
+
+
+def test_offline_recovery_boots_the_application_tier_after_before_applications(lab, tmp_path):
+    from .test_recover import back_up, lab_shape
+
+    make, s3, boxes, lines, config, _ = lab
+    found = lab_shape(jump=True)
+    found["spec"]["profiles"] = [{"name": "dr-site", "platform": {"vm": {"provider": "openstack"}}}]
+    found["spec"]["recovery"] = {"gates": [gate(MANUAL, "before-applications", "manual")]}
+    revision = back_up(config, s3, found)
+    timeline = []
+
+    def on_box(box):
+        box.open_targets = {("db", 5432)}
+        create = box.create_server
+
+        def create_server(name, *args, **kwargs):
+            if not kwargs.get("user_data"):
+                timeline.append(name)
+            return create(name, *args, **kwargs)
+
+        box.create_server = create_server
+
+    tool = make(on_box=on_box)
+    say = tool.say
+
+    def record(line):
+        if line.startswith("[WAITING_INPUT]"):
+            timeline.append("gate")
+        say(line)
+
+    tool.say = record
+    path = tmp_path / "gates.yaml"
+    path.write_text(yaml.safe_dump({"decisions": [{"gate": MANUAL, "action": "complete", "by": "erin"}]}))
+    assert tool.recover(None, "sys", "dr-site", revision=revision, gates_mode="file", gates_file=str(path),
+                        trust_store=True, waldur_is_unavailable=True, operator="olga") == offline.EXIT_OK
+    assert timeline == ["db", "jump", "gate", "app", "web", "bastion"]
