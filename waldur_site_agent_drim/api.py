@@ -12,6 +12,13 @@ import httpx
 
 logger = logging.getLogger(__name__)
 POST_ATTEMPTS = 6
+# Reads are retried longer: a deploy can keep the API answering 5xx for a
+# while, and an operation must not fail because of it (about 4 minutes).
+READ_ATTEMPTS = 8
+
+
+class Unavailable(Exception):
+    """Waldur did not answer (connection errors or 5xx) through every retry."""
 
 PROTOCOL_VERSION = "1.0"
 
@@ -38,20 +45,49 @@ class WaldurDR:
             timeout=60,
         )
 
+    def _send(self, method: str, url: str, attempts: int, **kwargs: Any) -> httpx.Response:
+        """One request, retried with backoff while Waldur cannot be reached
+        or answers 5xx; a 4xx is raised at once. The last error is raised
+        when every attempt failed."""
+        for attempt in range(attempts):
+            try:
+                response = self.client.request(method, url, **kwargs)
+                if response.status_code < 500:  # noqa: PLR2004
+                    response.raise_for_status()
+                    return response
+                error: Exception = httpx.HTTPStatusError(
+                    f"{response.status_code}", request=response.request, response=response
+                )
+            except httpx.TransportError as e:
+                error = e
+            if attempt + 1 == attempts:
+                raise error
+            delay = min(60, 2 ** (attempt + 1))
+            logger.warning("%s %s failed (%s); retrying in %ss", method, url, error, delay)
+            time.sleep(delay)
+        msg = "unreachable"
+        raise RuntimeError(msg)
+
+    def _read(self, url: str, **kwargs: Any) -> Any:
+        try:
+            return self._send("GET", url, READ_ATTEMPTS, **kwargs).json()
+        except (httpx.TransportError, httpx.HTTPStatusError) as e:
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500:  # noqa: PLR2004
+                raise
+            msg = f"Waldur is unavailable: {e}"
+            raise Unavailable(msg) from e
+
     def pending(self) -> list[dict[str, Any]]:
         """Operations waiting for this agent; fetching them claims them (§9.2)."""
-        response = self.client.get(
+        return self._read(
             "infosystem-dr-operations/",
             params={"executor": "agent", "state": ["PENDING", "RUNNING", "WAITING_INPUT"]},
         )
-        response.raise_for_status()
-        return response.json()
 
     def command(self, uuid: str) -> dict[str, Any]:
-        """The operation as a DR service executes it."""
-        response = self.client.get(f"infosystem-dr-operations/{uuid}/command/")
-        response.raise_for_status()
-        return response.json()
+        """The operation as a DR service executes it; retried while Waldur
+        is briefly unavailable (``Unavailable`` once it stays so)."""
+        return self._read(f"infosystem-dr-operations/{uuid}/command/")
 
     def post_event(self, uuid: str, payload: dict[str, Any]) -> dict[str, Any]:
         """Report one event; the answer says whether it applied.
@@ -60,26 +96,9 @@ class WaldurDR:
         an event whose ``seq`` it already has, so a retry never applies twice,
         and an hour-long capture does not fail on a restart of the API.
         """
-        for attempt in range(POST_ATTEMPTS):
-            try:
-                response = self.client.post(
-                    f"infosystem-dr-operations/{uuid}/events/", json=payload
-                )
-                if response.status_code < 500:  # noqa: PLR2004
-                    response.raise_for_status()
-                    return response.json()
-                error: Exception = httpx.HTTPStatusError(
-                    f"{response.status_code}", request=response.request, response=response
-                )
-            except httpx.TransportError as e:
-                error = e
-            if attempt + 1 == POST_ATTEMPTS:
-                raise error
-            delay = min(60, 2 ** (attempt + 1))
-            logger.warning("Posting event %s failed (%s); retrying in %ss", payload["seq"], error, delay)
-            time.sleep(delay)
-        msg = "unreachable"
-        raise RuntimeError(msg)
+        return self._send(
+            "POST", f"infosystem-dr-operations/{uuid}/events/", POST_ATTEMPTS, json=payload
+        ).json()
 
 
 class Emitter:

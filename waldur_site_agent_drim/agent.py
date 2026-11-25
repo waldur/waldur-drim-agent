@@ -260,7 +260,13 @@ class Agent:
         emit("started", stage="restore" if kind in ("validate", "recover") else "snapshot")
 
         def abort() -> bool:
-            return bool(self.api.command(uuid)["parameters"].get("abortRequested"))
+            try:
+                return bool(self.api.command(uuid)["parameters"].get("abortRequested"))
+            except api_module.Unavailable:
+                # Waldur being down is no reason to stop: carry on, and see
+                # an abort at the next check that reaches it.
+                logger.warning("Operation %s: cannot read the command; carrying on", uuid)
+                return False
 
         try:
             if kind == "validate":

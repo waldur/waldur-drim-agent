@@ -579,3 +579,55 @@ def test_rbd_arguments_stay_one_shell_token():
             reader.argv(VOL_WEB, bad)
     with pytest.raises(ValueError):
         cloud_module.RbdReader("volumes;id", ["rbd"]).argv(VOL_WEB, SNAPSHOT_IDS[0])
+
+
+def test_reading_the_command_survives_a_deploy_answering_500(monkeypatch):
+    answers = [httpx.Response(500), httpx.ConnectError("down"), httpx.Response(503),
+               httpx.Response(200, json={"taskId": TASK})]
+
+    def handler(request):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(api_module.time, "sleep", lambda seconds: None)
+    api = api_module.WaldurDR("http://waldur/api/", "t")
+    api.client = httpx.Client(base_url="http://waldur/api/", transport=httpx.MockTransport(handler))
+    assert api.command(TASK) == {"taskId": TASK}
+    assert answers == []
+
+
+def test_a_waldur_that_stays_down_is_unavailable_and_a_404_is_not_retried(monkeypatch):
+    calls = []
+
+    def handler(request):
+        calls.append(request)
+        return httpx.Response(500 if "command" in str(request.url) else 404)
+
+    monkeypatch.setattr(api_module.time, "sleep", lambda seconds: None)
+    api = api_module.WaldurDR("http://waldur/api/", "t")
+    api.client = httpx.Client(base_url="http://waldur/api/", transport=httpx.MockTransport(handler))
+    with pytest.raises(api_module.Unavailable):
+        api.command(TASK)
+    assert len(calls) == api_module.READ_ATTEMPTS
+    with pytest.raises(httpx.HTTPStatusError):
+        api.pending()
+    assert len(calls) == api_module.READ_ATTEMPTS + 1
+
+
+def test_a_backup_carries_on_when_its_abort_check_cannot_reach_waldur(setup):
+    make, _, _, _ = setup
+    agent, waldur = make()
+    original = waldur.command
+    reads = {"n": 0}
+
+    def flaky(uuid):
+        reads["n"] += 1
+        if reads["n"] > 1:  # every read after the first: Waldur is deploying
+            raise api_module.Unavailable("down")
+        return original(uuid)
+
+    waldur.command = flaky
+    agent.poll()
+    assert events(waldur)[-1] == "completed"

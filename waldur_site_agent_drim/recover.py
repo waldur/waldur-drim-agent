@@ -52,6 +52,7 @@ from typing import Any, Callable, Optional
 import yaml
 
 from waldur_site_agent_drim import package, sandbox
+from waldur_site_agent_drim.api import Unavailable
 from waldur_site_agent_drim.backup import Aborted, Precondition
 from waldur_site_agent_drim.validate import (
     FAILED,
@@ -289,7 +290,7 @@ class Recovery(Restore):
             box,
             s3,
             emit,
-            lambda: bool((self.read_command().get("parameters") or {}).get("abortRequested")),
+            self._abort_requested,
             settings,
             parallel_restores,
             sleep,
@@ -305,6 +306,14 @@ class Recovery(Restore):
         self.probe = ""
 
     # --- plumbing ------------------------------------------------------
+
+    def _abort_requested(self) -> bool:
+        try:
+            return bool((self.read_command().get("parameters") or {}).get("abortRequested"))
+        except Unavailable:
+            # Waldur briefly down: keep working; an abort is seen later.
+            logger.warning("Recovery %s: cannot read the command; carrying on", self.operation)
+            return False
 
     def _temp(self, kind: str, resource_id: str) -> str:
         self._made(kind, resource_id)
@@ -440,7 +449,15 @@ class Recovery(Restore):
         started = self.clock()
         limit = gate.get("timeoutSeconds")
         while True:
-            command = self.read_command()
+            try:
+                command = self.read_command()
+            except Unavailable:
+                # Waldur briefly down: keep waiting at the gate.
+                logger.warning("Recovery %s: cannot read the command at gate %s; waiting", self.operation, gate["id"])
+                if isinstance(limit, int) and self.clock() - started > limit + GATE_GRACE_SECONDS:
+                    raise RecoveryFailed("input-timeout", f"gate {gate['id']} was not cleared in time") from None
+                self.sleep(self.settings.gate_poll_interval)
+                continue
             if (command.get("parameters") or {}).get("abortRequested"):
                 raise Aborted
             entry: dict[str, Any] = next(

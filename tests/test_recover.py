@@ -598,3 +598,24 @@ def test_no_key_goes_into_a_recovery_with_an_unfiltered_port(setup, monkeypatch)
     assert all(s["key_name"] is None for s in box.servers.values())
     probe = [s for s in box.servers.values() if s["user_data"]][0]
     assert [r["host"] for r in plan_of(probe["user_data"])["rows"]] == [None]
+
+
+def test_waldur_down_while_waiting_at_a_gate_does_not_fail_the_recovery(setup):
+    from waldur_site_agent_drim.api import Unavailable
+
+    make, boxes, _, _ = setup
+    agent, waldur = make(clear_after=1)
+    original = waldur.command
+    state = {"failed": 0}
+
+    def flaky(uuid):
+        if waldur.waiting_at() and state["failed"] < 3:  # a deploy while people approve
+            state["failed"] += 1
+            raise Unavailable("500")
+        return original(uuid)
+
+    waldur.command = flaky
+    agent.poll()
+    assert state["failed"] == 3
+    assert names(waldur)[-1] == "completed"
+    assert recovered(boxes[0])
