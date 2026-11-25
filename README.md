@@ -138,6 +138,162 @@ not; controllers and computes do.
 > exists to protect. Keep the keyring readable by the agent's user only
 > (mode 0600).
 
+## Validation
+
+A `validate` operation restores a package revision in isolation, checks it
+and deletes everything again (DRIM §8). The revision is the command's
+`parameters.revision`, or the newest one in the store; the manifest restored
+is the package's own `manifest.yaml`. Four levels run in order, each timed:
+
+1. **package**: `index.json` against `parameters.indexChecksum` when Waldur
+   sends it, every small artifact's size and SHA-256, and every disk's
+   compressed and raw SHA-256 while it streams, decompressed, into a Glance
+   image. Checksums are checked on the artifact, before anything is restored
+   (§8.1): volumes are made only once every disk has checked out, and a
+   mismatch restores nothing. Glance's stored size is compared too, since a
+   short raw import has no integrity check of its own.
+2. **infrastructure**: a volume per disk; per VM a server booted from its
+   root volume with the data volumes in disk order, on the smallest flavor
+   that meets `requirements` (or `flavor_overrides`), level by level in
+   `bootOrder`. A VM passes when it is ACTIVE and its serial console shows a
+   booted guest (a `login:` prompt, cloud-init's "finished", or systemd
+   reaching the multi-user target). Kernel panics and emergency shells fail
+   it. A guest that writes nothing to its console is `inconclusive`.
+3. **connectivity**: the manifest's tcp checks, positive and negative, run by
+   probe VMs (`probe_image`, which needs python3 and cloud-init). The
+   components' security groups are recreated from `topology.securityGroups`,
+   with `remoteRef` mapped to the recreated groups. A probe stands in for a
+   check's `from` component: it gets that component's groups on that
+   component's networks. A *control* probe, which every restored port
+   admits, runs first and finds which targets listen. A negative check
+   (`expect: blocked`) passes only when its target is known to listen.
+   Otherwise it is `inconclusive`, never `passed` (§8.2a).
+4. **application**: the policy's `http` and `tcp` checks, from the control
+   probe or the named component. `script` checks are `skipped`: the service
+   has no access inside the guests.
+
+The networks have no router and no gateway (`isolation: strict`). With
+`addressing: source` (the default) each one gets its captured CIDR, and each
+interface asks for its captured address, so literal-CIDR rules keep their
+meaning. Teardown runs on every exit path, including a failed check and an
+abort (§8.3). Every resource carries the operation (name prefix
+`drimv-<8 chars>-`, plus a description, metadata or image tag), so what a
+dead run left can be removed:
+
+```bash
+waldur_site_drim_agent -c drim-agent.yaml cleanup --operation <operation uuid>
+```
+
+The agent also does this itself for a validation it finds interrupted when
+it starts.
+
+A failed check is still a completed operation, with verdict `failed`. The
+operation fails only when the run itself breaks. The agent reports
+`started` (stage `restore`), `progress` (stages `restore`, `verify`,
+`cleanup`, with the same detail as a backup), then:
+
+```json
+{
+  "event": "validation-summary",
+  "revision": "2026-11-24T03-00-12Z",
+  "verdict": "passed",
+  "executed": 6,
+  "checks": [
+    {"level": "package", "name": "checksum", "verdict": "passed"},
+    {"level": "infrastructure", "name": "vm-running db-1", "verdict": "passed", "modeAchieved": "preserve"},
+    {"level": "connectivity", "name": "tcp web-1 -> db-1:5432", "verdict": "passed"},
+    {"level": "connectivity", "name": "tcp db-1 -/-> web-1:22", "verdict": "inconclusive"}
+  ],
+  "levels": [
+    {"level": "package", "verdict": "passed", "durationSeconds": 212.4},
+    {"level": "infrastructure", "verdict": "passed", "durationSeconds": 95.0},
+    {"level": "connectivity", "verdict": "inconclusive", "durationSeconds": 71.2},
+    {"level": "application", "verdict": "skipped", "durationSeconds": 0.0}
+  ],
+  "cloneSeconds": 402.7,
+  "tornDown": true,
+  "report": {
+    "path": "validations/<operation>/report.json",
+    "sha256": "…",
+    "signatureAlgorithm": "ed25519",
+    "publicKeyFingerprint": "SHA256:…"
+  }
+}
+```
+
+and `completed`. Names come from the manifest's components and checks: no
+addresses, ids or hosts. `cloneSeconds` runs from the first resource made to
+the end of teardown. Level times are wall-clock. The package level includes
+streaming the disks into Glance, and the probes serve the connectivity and
+application levels at once, so each of those levels is charged the probe
+runs it took part in.
+
+```yaml
+validation:
+  project_id: <the validation project's id>
+  # cloud: drim-validation   # optional clouds.yaml entry scoped to it;
+  #                          # otherwise openstack.cloud is re-scoped
+  probe_image: Rocky 9
+  probe_flavor: m1.small
+  flavor_overrides: {}       # component name -> flavor
+  addressing: source         # or: ephemeral (numbered from network_cidr)
+  network_cidr: 10.199.0.0/24
+  boot_timeout: 900
+  parallel_restores: 4       # default: parallel_disks
+signing_key_path: /etc/drim-agent/signing.pem
+```
+
+### Signed evidence
+
+Each run writes three objects next to the package it validated, under
+`<infosystem>/<revision>/validations/<operation>/`. The package and its
+`index.json` are never changed.
+
+- `report.json`: the verdict, every level with its checks and durations, the
+  package's index SHA-256 and revision, per-artifact results, per security
+  group how many rules were restored faithfully, degraded (an unmapped
+  literal CIDR) or dropped (§6.8a), clone time, teardown, producer, and start
+  and finish times.
+- `report.json.sig`: the raw 64-byte Ed25519 signature over the exact bytes
+  of `report.json`.
+- `report.json.pub`: the public key (PEM).
+
+Without `signing_key_path` validations are refused (`precondition-failed`):
+an unsigned report is no evidence. Make a key once, and register its public
+half and fingerprint with Waldur:
+
+```bash
+openssl genpkey -algorithm ed25519 -out /etc/drim-agent/signing.pem
+chmod 600 /etc/drim-agent/signing.pem
+openssl pkey -in /etc/drim-agent/signing.pem -pubout -out signing.pub
+```
+
+Anyone holding the package can check a report without Waldur (OpenSSL 3):
+
+```bash
+openssl pkeyutl -verify -pubin -inkey report.json.pub -rawin \
+    -in report.json -sigfile report.json.sig
+```
+
+Or in Python, with `cryptography`:
+
+```python
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+key = load_pem_public_key(open("report.json.pub", "rb").read())
+key.verify(open("report.json.sig", "rb").read(), open("report.json", "rb").read())
+print("signature valid")  # verify() raises InvalidSignature otherwise
+```
+
+Check the key against the one you trust, not only against the
+`report.json.pub` next to the report: anyone who can write to the store can
+replace both. The fingerprint is `SHA256:` and the hex SHA-256 of the raw
+32-byte public key, as `report.json` and Waldur show it:
+
+```bash
+openssl pkey -pubin -in report.json.pub -outform DER | tail -c 32 | sha256sum
+```
+
 ## Running
 
 ```bash

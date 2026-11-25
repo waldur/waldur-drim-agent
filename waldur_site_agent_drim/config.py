@@ -54,6 +54,38 @@ class RbdConfig(BaseModel):
     mode: Literal["diff", "export"] = "diff"
 
 
+class ValidationConfig(BaseModel):
+    """Where and how a package is restored to be validated (§8.3).
+
+    Everything a run makes lives in ``project_id``, on networks of its own
+    with no router, and is deleted on every exit path. ``cloud`` is a
+    ``clouds.yaml`` entry scoped to that project; without it the agent's own
+    cloud connection is re-scoped to the project, so its user needs a role
+    there.
+    """
+
+    project_id: str
+    cloud: Optional[str] = None
+    # The probe VMs that run the reachability and application checks: an
+    # image with python3 and cloud-init (Rocky 9, say), and a flavor that
+    # boots it.
+    probe_image: str
+    probe_flavor: str
+    # A component's flavor is the smallest one that meets its requirements;
+    # name one here per component to override that.
+    flavor_overrides: dict[str, str] = {}
+    # ``source`` restores each network with its captured CIDR and asks for
+    # each interface's captured address, so literal-CIDR rules keep their
+    # meaning; the networks have no router, so nothing clashes. ``ephemeral``
+    # numbers them from ``network_cidr`` instead.
+    addressing: Literal["source", "ephemeral"] = "source"
+    network_cidr: str = "10.199.0.0/24"
+    # Seconds a restored VM, or a probe, has to boot.
+    boot_timeout: int = Field(default=900, ge=30)
+    # Disks restored at a time; defaults to ``parallel_disks``.
+    parallel_restores: Optional[int] = Field(default=None, ge=1, le=32)
+
+
 class AgentConfig(BaseModel):
     """The whole configuration."""
 
@@ -72,6 +104,11 @@ class AgentConfig(BaseModel):
     stores: list[StoreConfig]
     # The DRIM JSON schema to ship in each package's representation-info.
     schema_path: Optional[str] = None
+    # Restoring a package to validate it; without it validations are refused.
+    validation: Optional[ValidationConfig] = None
+    # The Ed25519 private key (PEM) that signs each validation report.
+    # Without it validations are refused: an unsigned report is no evidence.
+    signing_key_path: Optional[str] = None
 
     def store_for(self, store: dict) -> StoreConfig:
         """The configured credentials for a command's store."""

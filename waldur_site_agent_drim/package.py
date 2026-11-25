@@ -236,3 +236,68 @@ class PackageWriter:
             "index": index,
             "capture": capture,
         }
+
+
+READ_BYTES = 4 * 1024 * 1024
+
+
+class PackageReader:
+    """Reading back the objects of one infosystem's packages."""
+
+    def __init__(self, client: Any, bucket: str, infosystem_id: str) -> None:
+        """The packages under ``<infosystem-id>/``."""
+        self.client, self.bucket = client, bucket
+        self.root = f"{infosystem_id}/"
+
+    def revisions(self) -> list[str]:
+        """Revision names, oldest first (they are UTC timestamps)."""
+        found: list[str] = []
+        token: Optional[str] = None
+        while True:
+            params: dict[str, Any] = {
+                "Bucket": self.bucket,
+                "Prefix": self.root,
+                "Delimiter": "/",
+            }
+            if token:
+                params["ContinuationToken"] = token
+            page = self.client.list_objects_v2(**params)
+            for prefix in page.get("CommonPrefixes") or []:
+                name = prefix["Prefix"][len(self.root) :].strip("/")
+                if name:
+                    found.append(name)
+            if not page.get("IsTruncated"):
+                break
+            token = page.get("NextContinuationToken")
+        return sorted(found)
+
+    def key(self, revision: str, path: str) -> str:
+        """The object key of a path in a revision."""
+        return f"{self.root}{revision}/{path}"
+
+    def read(self, revision: str, path: str) -> bytes:
+        """A small object, whole."""
+        return self.client.get_object(Bucket=self.bucket, Key=self.key(revision, path))[
+            "Body"
+        ].read()
+
+    def chunks(self, revision: str, path: str) -> Any:
+        """A large object's bytes, streamed."""
+        body = self.client.get_object(Bucket=self.bucket, Key=self.key(revision, path))["Body"]
+        try:
+            while True:
+                chunk = body.read(READ_BYTES)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            body.close()
+
+    def put(self, revision: str, path: str, data: bytes, content_type: str) -> None:
+        """Write one object beside a revision's artifacts (never into its index)."""
+        self.client.put_object(
+            Bucket=self.bucket,
+            Key=self.key(revision, path),
+            Body=data,
+            ContentType=content_type,
+        )

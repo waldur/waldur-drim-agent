@@ -21,7 +21,7 @@ from typing import Any, Callable, Optional
 
 from waldur_site_agent_drim import api as api_module
 from waldur_site_agent_drim import config as config_module
-from waldur_site_agent_drim import package
+from waldur_site_agent_drim import package, sandbox, signing, validate
 from waldur_site_agent_drim.backup import Aborted, Backup, Precondition
 from waldur_site_agent_drim.cloud import Cloud, RbdReader
 
@@ -51,6 +51,7 @@ class Agent:
         api: Optional[api_module.WaldurDR] = None,
         cloud_factory: Optional[Callable[[str], Any]] = None,
         s3_factory: Optional[Callable[..., Any]] = None,
+        sandbox_factory: Optional[Callable[..., Any]] = None,
     ) -> None:
         """Set up from the configuration; the factories are for tests."""
         self.config = config
@@ -59,6 +60,7 @@ class Agent:
         )
         self.cloud_factory = cloud_factory or Cloud
         self.s3_factory = s3_factory or package.s3_client
+        self.sandbox_factory = sandbox_factory or self._sandbox
         # Operations this process has started; any other running one was
         # interrupted by a restart.
         self.started: set[str] = set()
@@ -81,7 +83,74 @@ class Agent:
     def _fail_interrupted(self, operation: dict[str, Any]) -> None:
         emit = api_module.Emitter(self.api, operation["uuid"], operation["last_seq"])
         logger.warning("Operation %s was interrupted; reporting it failed", operation["uuid"])
+        if str(operation.get("operation") or "") == "validate" and self.config.validation:
+            # The restored copy of a run that died with the agent.
+            try:
+                self.cleanup(operation["uuid"])
+            except Exception:
+                logger.exception("Could not clean up after operation %s", operation["uuid"])
         emit("failed", reasonCode="internal-error")
+
+    def _sandbox(self, operation: str) -> sandbox.Sandbox:
+        settings = self.config.validation
+        if settings is None:
+            msg = "validation is not configured"
+            raise Precondition(msg)
+        return sandbox.Sandbox(
+            operation, settings.project_id, self.config.openstack.cloud, settings.cloud
+        )
+
+    def cleanup(self, operation: str) -> dict[str, list[str]]:
+        """Delete what a validation run left; returns what could not be deleted."""
+        box = self.sandbox_factory(operation)
+        found = box.leftovers()
+        logger.info(
+            "Operation %s left %s",
+            operation,
+            ", ".join(f"{len(v)} {k}" for k, v in found.items() if v) or "nothing",
+        )
+        validate.teardown(box, found)
+        return {k: v for k, v in found.items() if v}
+
+    def _s3(self, command: dict[str, Any]) -> Any:
+        if not command.get("store"):
+            msg = "the command names no package store"
+            raise Precondition(msg)
+        store = self.config.store_for(command["store"])
+        return self.s3_factory(
+            store.endpoint or command["store"]["endpoint"],
+            store.region or command["store"].get("region") or "",
+            store.access_key,
+            store.secret_key,
+            store.verify_ssl,
+        )
+
+    def _validation(
+        self, command: dict[str, Any], emit: Callable[..., Any], abort: Callable[[], bool]
+    ) -> validate.Validation:
+        settings = self.config.validation
+        if settings is None:
+            msg = "validation is not configured"
+            raise Precondition(msg)
+        if not self.config.signing_key_path:
+            msg = "no signing key is configured: an unsigned report is no evidence"
+            raise Precondition(msg)
+        try:
+            signer = signing.Signer.load(self.config.signing_key_path)
+        except signing.SigningKeyError as e:
+            raise Precondition(str(e)) from e
+        s3 = self._s3(command)
+        return validate.Validation(
+            command,
+            self.sandbox_factory(command["taskId"]),
+            s3,
+            emit,
+            abort,
+            producer_version(),
+            signer,
+            settings,
+            settings.parallel_restores or self.config.parallel_disks,
+        )
 
     def execute(self, operation: dict[str, Any]) -> None:
         """Run one operation through to a terminal event."""
@@ -89,29 +158,35 @@ class Agent:
         self.started.add(uuid)
         emit = api_module.Emitter(self.api, uuid, operation.get("last_seq", -1))
         command = self.api.command(uuid)
+        kind = command.get("operation")
         emit("accepted")
-        emit("started", stage="snapshot")
+        emit("started", stage="restore" if kind == "validate" else "snapshot")
+
+        def abort() -> bool:
+            return bool(self.api.command(uuid)["parameters"].get("abortRequested"))
+
         try:
-            if command["operation"] != "backup":
-                msg = f"this DR service cannot {command['operation']} yet"
+            if kind == "validate":
+                summary = self._validation(command, emit, abort).run()
+                emit("validation-summary", **summary)
+                emit("completed")
+                logger.info(
+                    "Operation %s completed: revision %s %s",
+                    uuid,
+                    summary["revision"],
+                    summary["verdict"],
+                )
+                return
+            if kind != "backup":
+                msg = f"this DR service cannot {kind} yet"
                 raise Precondition(msg)
-            if not command.get("store"):
-                msg = "the command names no package store"
-                raise Precondition(msg)
-            store = self.config.store_for(command["store"])
-            s3 = self.s3_factory(
-                store.endpoint or command["store"]["endpoint"],
-                store.region or command["store"].get("region") or "",
-                store.access_key,
-                store.secret_key,
-                store.verify_ssl,
-            )
+            s3 = self._s3(command)
             stored = Backup(
                 command,
                 self.cloud_factory(self.config.openstack.cloud),
                 s3,
                 emit,
-                lambda: bool(self.api.command(uuid)["parameters"].get("abortRequested")),
+                abort,
                 producer_version(),
                 self.config.schema_path,
                 RbdReader(self.config.rbd.pool, self.config.rbd.command, self.config.rbd.mode)
@@ -153,11 +228,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("-c", "--config", required=True, help="the agent's YAML configuration")
     parser.add_argument("--once", action="store_true", help="poll once and exit")
+    commands = parser.add_subparsers(dest="command")
+    cleanup = commands.add_parser(
+        "cleanup", help="delete what a validation run left in the validation project"
+    )
+    cleanup.add_argument("--operation", required=True, help="the operation's UUID")
     args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     agent = Agent(config_module.load(args.config))
+    if args.command == "cleanup":
+        left = agent.cleanup(args.operation.replace("-", ""))
+        return 1 if left else 0
     if args.once:
         agent.poll()
     else:
