@@ -418,6 +418,11 @@ class Sandbox:
         for kind in KINDS[:-1]:
             for resource_id in left[kind]:
                 try:
+                    if kind == "groups":
+                        # Neutron keeps a project's default group from its
+                        # members; it would outlive the project.
+                        self.admin.network.delete_security_group(resource_id, ignore_missing=True)
+                        continue
                     self.delete(kind, resource_id)
                 except Exception:
                     # The project goes regardless; a straggler is logged.
