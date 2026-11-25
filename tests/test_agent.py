@@ -173,6 +173,7 @@ def setup():
                 uuid="st1",
                 bucket="drim-packages",
                 endpoint="http://127.0.0.1:3900",
+                waldur_endpoint="http://far:3900",
                 access_key="k",
                 secret_key="s",
             )
@@ -468,3 +469,29 @@ def test_a_refused_event_is_not_retried(monkeypatch):
 def test_a_personal_access_token_is_sent_as_bearer():
     assert api_module.authorization("w_1767225600_abc") == "Bearer w_1767225600_abc"
     assert api_module.authorization("0123456789abcdef") == "Token 0123456789abcdef"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"bucket": "someone-elses"},  # matched by uuid, another bucket
+        {"endpoint": "http://attacker.example:9000"},
+    ],
+)
+def test_a_command_naming_another_bucket_or_endpoint_is_refused(setup, change):
+    make, s3, clouds, s3_args = setup
+    cmd = command()
+    cmd["store"] = {**cmd["store"], **change}
+    agent, waldur = make(cmd)
+    agent.poll()
+    assert waldur.events[-1]["reasonCode"] == "precondition-failed"
+    assert s3_args == [] and clouds == [] and s3.objects == {}
+
+
+def test_a_store_without_a_configured_endpoint_is_refused(setup):
+    make, _, clouds, s3_args = setup
+    agent, waldur = make()
+    agent.config.stores[0] = agent.config.stores[0].model_copy(update={"endpoint": None})
+    agent.poll()
+    assert waldur.events[-1]["reasonCode"] == "precondition-failed"
+    assert s3_args == [] and clouds == []

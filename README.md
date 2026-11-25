@@ -48,7 +48,8 @@ openstack:
 stores:
   - uuid: <the store's uuid in Waldur>   # or match by bucket alone
     bucket: drim-packages
-    endpoint: http://127.0.0.1:3900      # optional: how the agent reaches it
+    endpoint: http://127.0.0.1:3900      # required: where the agent reads and writes
+    waldur_endpoint: http://far:3900     # optional: the endpoint Waldur names, when it differs
     region: garage
     access_key: <key id>
     secret_key: <secret>
@@ -74,7 +75,10 @@ that permission:
 
 A user's API token works too, with all of that user's rights.
 
-Waldur never hands out store credentials, so they live here. The OpenStack
+Waldur never hands out store credentials, so they live here. The agent only
+ever uses the configured `endpoint` and `bucket`: a command naming another
+bucket, or an endpoint other than `waldur_endpoint` (or `endpoint`), fails
+with `precondition-failed` rather than being followed. The OpenStack
 credentials come from `clouds.yaml` and must be able to snapshot the
 infosystem's volumes and, for `quiesced`, stop and start its servers.
 

@@ -199,10 +199,23 @@ class Agent:
         if not command.get("store"):
             msg = "the command names no package store"
             raise Precondition(msg)
-        store = self.config.store_for(command["store"])
+        named = command["store"]
+        store = self.config.store_for(named)
+        if not store.endpoint:
+            msg = f"the store {store.bucket!r} has no configured endpoint"
+            raise Precondition(msg)
+        if named.get("bucket") != store.bucket:
+            msg = f"the command names bucket {named.get('bucket')!r}, not the configured {store.bucket!r}"
+            raise Precondition(msg)
+        known = (store.waldur_endpoint or store.endpoint).rstrip("/")
+        if named.get("endpoint") and str(named["endpoint"]).rstrip("/") != known:
+            msg = f"the command names endpoint {named['endpoint']!r}, not the configured {known!r}"
+            raise Precondition(msg)
+        # From here on the configured store is the only one used.
+        command["store"] = {**named, "bucket": store.bucket, "endpoint": store.endpoint}
         return self.s3_factory(
-            store.endpoint or command["store"]["endpoint"],
-            store.region or command["store"].get("region") or "",
+            store.endpoint,
+            store.region or named.get("region") or "",
             store.access_key,
             store.secret_key,
             store.verify_ssl,

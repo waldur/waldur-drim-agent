@@ -337,7 +337,7 @@ def setup(key_path):
     config = AgentConfig(
         waldur_api_url="http://waldur/api/",
         waldur_api_token="t",
-        stores=[StoreConfig(uuid="st1", bucket="drim-packages", access_key="k", secret_key="s")],
+        stores=[StoreConfig(uuid="st1", bucket="drim-packages", endpoint="http://far:3900", access_key="k", secret_key="s")],
         validation=ValidationConfig(probe_image="Rocky 9", probe_flavor="m1.small"),
         signing_key_path=key_path,
     )

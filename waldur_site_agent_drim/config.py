@@ -13,13 +13,18 @@ class StoreConfig(BaseModel):
     """Credentials for a package store, which Waldur never hands out.
 
     A store is matched to a command's by ``uuid`` when given, else by
-    ``bucket``. ``endpoint`` overrides the address Waldur names, for a store
-    the agent reaches by another route (``127.0.0.1``, say).
+    ``bucket``. The agent always writes to the configured ``endpoint`` and
+    ``bucket``, never to what a command names: a command naming another
+    bucket, or another endpoint than ``waldur_endpoint`` (the address Waldur
+    knows the store by, when the agent reaches it by another route such as
+    ``127.0.0.1``; ``endpoint`` when unset), is refused.
     """
 
     uuid: Optional[str] = None
     bucket: str
+    # Required: a store without one is refused.
     endpoint: Optional[str] = None
+    waldur_endpoint: Optional[str] = None
     region: Optional[str] = None
     access_key: str
     secret_key: str

@@ -164,7 +164,7 @@ def setup():
     config = AgentConfig(
         waldur_api_url="http://waldur/api/",
         waldur_api_token="t",
-        stores=[StoreConfig(uuid="st1", bucket="drim-packages", access_key="k", secret_key="s")],
+        stores=[StoreConfig(uuid="st1", bucket="drim-packages", endpoint="http://far:3900", access_key="k", secret_key="s")],
         recovery=RecoveryConfig(
             targets={"dr-site": RecoveryTargetConfig(project_id="p-dr", external_network="public")},
             probe_image="Rocky 9",
