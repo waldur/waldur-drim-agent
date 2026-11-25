@@ -1027,18 +1027,17 @@ class Validation(Restore):
         manifest: Any,
         small: dict[str, Any],
     ) -> Check:
-        """The manifest against the schema the package ships, else the configured one."""
+        """The manifest against the configured schema.
+
+        Never the copy the package ships: whoever can write to the store
+        could replace it with one that accepts anything.
+        """
         import jsonschema  # noqa: PLC0415
 
-        shipped = "representation-info/drim-schema-v1beta1.json"
-        if shipped in small:
-            schema = json.loads(reader.read(revision, shipped))
-            origin = "package"
-        elif self.schema_path:
-            schema = json.loads(Path(self.schema_path).read_text())
-            origin = "configured"
-        else:
+        if not self.schema_path:
             return Check("package", "manifest-schema", SKIPPED, reason="no-schema")
+        schema = json.loads(Path(self.schema_path).read_text())
+        origin = "configured"
         errors = list(jsonschema.Draft202012Validator(schema).iter_errors(manifest))
         return Check(
             "package",

@@ -905,3 +905,27 @@ def test_the_reader_lists_and_reads_only_valid_names():
             reader.key(revision, path)
     with pytest.raises(ValueError):
         package.PackageReader(s3, "b", "../sys")
+
+
+def test_the_schema_check_uses_the_configured_schema_not_the_packages(setup, tmp_path):
+    import time
+
+    make, s3, _, _, config = setup
+    permissive = tmp_path / "permissive.json"
+    permissive.write_text(json.dumps({"type": "object"}))
+    config.schema_path = str(permissive)
+    time.sleep(1.1)  # a newer revision, shipping the permissive schema
+    backup = FakeWaldur([{"uuid": TASK, "state": "PENDING", "last_seq": -1}], command("backup", TASK))
+    agent_module.Agent(config, backup, FakeCloud, lambda *a: s3).poll()
+    revision = backup.events[-2]["revision"]
+    assert f"sys/{revision}/representation-info/drim-schema-v1beta1.json" in s3.objects
+    strict = tmp_path / "strict.json"
+    strict.write_text(json.dumps({"type": "object", "required": ["notInTheManifest"]}))
+    config.schema_path = str(strict)
+    agent, waldur = make()
+    agent.poll()
+    assert verdicts(waldur)["manifest-schema"] == "failed"
+    config.schema_path = None
+    agent, waldur = make()
+    agent.poll()
+    assert verdicts(waldur)["manifest-schema"] == "skipped"
