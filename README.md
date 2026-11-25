@@ -45,6 +45,8 @@ waldur_api_token: <token of the user named in the DR policy>
 poll_interval: 30
 openstack:
   cloud: overcloud          # an entry of clouds.yaml
+  allowed_projects:         # required for backups: projects whose servers and volumes may be touched
+    - <project id of the protected infosystem>
 stores:
   - uuid: <the store's uuid in Waldur>   # or match by bucket alone
     bucket: drim-packages
@@ -74,6 +76,14 @@ that permission:
   bound to that infosystem.
 
 A user's API token works too, with all of that user's rights.
+
+The server and volume ids a backup works on come from Waldur, while the
+agent's OpenStack credentials usually reach every project. Before snapshotting,
+reading, stopping or starting anything, the agent looks each server and volume
+up and refuses the whole backup (`precondition-failed`, nothing touched) unless
+it belongs to one of `openstack.allowed_projects`. A recovery writes only into
+its target's configured `project_id`; a scoped `cloud` landing elsewhere is
+refused.
 
 Waldur never hands out store credentials, so they live here. The agent only
 ever uses the configured `endpoint` and `bucket`: a command naming another

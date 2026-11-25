@@ -295,6 +295,7 @@ class Agent:
                 if self.config.rbd
                 else None,
                 self.config.parallel_disks,
+                self.config.openstack.allowed_projects,
             ).run()
             emit("package-stored", **stored)
         except Aborted:

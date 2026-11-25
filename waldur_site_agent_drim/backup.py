@@ -67,8 +67,11 @@ class Backup:
         schema_path: Optional[str] = None,
         rbd: Optional[RbdReader] = None,
         parallel_disks: int = 4,
+        allowed_projects: Optional[list[str]] = None,
     ) -> None:
-        """Prepare a run of ``command``."""
+        """Prepare a run of ``command``; only servers and volumes of
+        ``allowed_projects`` are touched."""
+        self.allowed_projects = set(allowed_projects or [])
         self.rbd = rbd
         self.parallel_disks = parallel_disks
         self.command = command
@@ -113,6 +116,23 @@ class Backup:
             msg = "the manifest has no VM to capture"
             raise Precondition(msg)
         return result
+
+    def _check_projects(self, vms: list[tuple[dict[str, Any], list[str]]]) -> None:
+        """Refuse, before touching anything, a server or volume outside the
+        allowed projects: the ids come from Waldur, the credentials reach
+        every project."""
+        if not self.allowed_projects:
+            msg = "no openstack.allowed_projects are configured"
+            raise Precondition(msg)
+        for component, volume_ids in vms:
+            checks = [("volume", v, self.cloud.volume_project) for v in volume_ids]
+            server = (component.get("source") or {}).get("serverId")
+            if server:
+                checks.append(("server", server, self.cloud.server_project))
+            for kind, resource_id, project_of in checks:
+                if project_of(resource_id) not in self.allowed_projects:
+                    msg = f"{component['name']}: the {kind} is not in an allowed project"
+                    raise Precondition(msg)
 
     def _export_all(
         self,
@@ -265,6 +285,7 @@ class Backup:
         images: list[str] = []
         stopped: list[tuple[str, int]] = []
         cloud = self.cloud
+        self._check_projects(vms)
         try:
             # --- snapshot: all of them together, as close in time as possible
             self.emit("progress", stage="snapshot", progressPercent=2)

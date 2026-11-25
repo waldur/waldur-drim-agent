@@ -365,6 +365,9 @@ class Recovery(Restore):
             self._gates("before-transfer")
             self.check_abort()
             self.box.open()
+            if self.target.project_id and self.box.project_id != self.target.project_id:
+                msg = "the recovery target's connection is not scoped to its configured project"
+                raise Precondition(msg)
             self.flavors = {c["name"]: self._flavor(c) for c in vms}
             volumes: dict[tuple[str, int], str] = {}
             jobs = [(c, n) for c in vms for n in range(len(c.get("disks") or []))]

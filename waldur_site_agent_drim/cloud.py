@@ -46,6 +46,14 @@ class Cloud:
                 raise TimeoutError(msg)
             time.sleep(POLL_SECONDS)
 
+    def volume_project(self, volume_id: str) -> str:
+        """The project a volume belongs to."""
+        return str(self.conn.block_storage.get_volume(volume_id).project_id or "")
+
+    def server_project(self, server_id: str) -> str:
+        """The project a server belongs to."""
+        return str(self.conn.compute.get_server(server_id).project_id or "")
+
     def snapshot(self, volume_id: str, name: str) -> str:
         """Start a snapshot of a volume, attached or not."""
         return self.conn.block_storage.create_snapshot(

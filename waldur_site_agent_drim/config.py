@@ -32,9 +32,17 @@ class StoreConfig(BaseModel):
 
 
 class OpenStackConfig(BaseModel):
-    """The cloud the agent captures from, as an entry of ``clouds.yaml``."""
+    """The cloud the agent captures from, as an entry of ``clouds.yaml``.
+
+    ``allowed_projects`` are the project ids whose servers and volumes a
+    backup may snapshot, read, stop and start. The ids in a command come from
+    Waldur, and the agent's credentials reach every project; a server or
+    volume of any other project is refused before anything is touched.
+    Without it backups are refused.
+    """
 
     cloud: str = "overcloud"
+    allowed_projects: list[str] = []
 
 
 class RbdConfig(BaseModel):

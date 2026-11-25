@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from waldur_site_agent_drim import validate as validate_module
 from waldur_site_agent_drim import agent as agent_module
 from waldur_site_agent_drim import signing, validate
-from waldur_site_agent_drim.config import AgentConfig, StoreConfig, ValidationConfig
+from waldur_site_agent_drim.config import AgentConfig, OpenStackConfig, StoreConfig, ValidationConfig
 
 from .test_agent import FakeCloud, FakeS3, FakeWaldur
 
@@ -337,6 +337,7 @@ def setup(key_path):
     config = AgentConfig(
         waldur_api_url="http://waldur/api/",
         waldur_api_token="t",
+        openstack=OpenStackConfig(allowed_projects=["p-sys"]),
         stores=[StoreConfig(uuid="st1", bucket="drim-packages", endpoint="http://far:3900", access_key="k", secret_key="s")],
         validation=ValidationConfig(probe_image="Rocky 9", probe_flavor="m1.small"),
         signing_key_path=key_path,

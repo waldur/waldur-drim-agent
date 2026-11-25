@@ -9,6 +9,7 @@ from waldur_site_agent_drim import recover
 from waldur_site_agent_drim.backup import Precondition
 from waldur_site_agent_drim.config import (
     AgentConfig,
+    OpenStackConfig,
     RecoveryConfig,
     RecoveryTargetConfig,
     StoreConfig,
@@ -105,9 +106,11 @@ class FakeTarget(FakeSandbox):
         self.open_targets = {("db-1", 5432)}
         self.probe_error = False
         self.opened = False
+        self.scoped_to = "p-dr"
 
     def open(self):
         self.opened = True
+        self.project_id = self.scoped_to
         return None
 
     def create_network(self, name, cidr, pools=None, gateway_ip=None):
@@ -164,6 +167,7 @@ def setup():
     config = AgentConfig(
         waldur_api_url="http://waldur/api/",
         waldur_api_token="t",
+        openstack=OpenStackConfig(allowed_projects=["p-sys"]),
         stores=[StoreConfig(uuid="st1", bucket="drim-packages", endpoint="http://far:3900", access_key="k", secret_key="s")],
         recovery=RecoveryConfig(
             targets={"dr-site": RecoveryTargetConfig(project_id="p-dr", external_network="public")},
@@ -532,4 +536,16 @@ def test_a_startup_gate_on_a_component_that_boots_later_is_refused(setup, monkey
     agent.poll()
     assert waldur.events[-1]["reasonCode"] == "precondition-failed"
     assert "state-changed" not in names(waldur)
+    assert boxes[0].made == []
+
+
+def test_a_target_connection_scoped_elsewhere_writes_nothing(setup):
+    make, boxes, _, _ = setup
+
+    def configure(box):
+        box.scoped_to = "p-someone-else"
+
+    agent, waldur = make(gates=[], configure=configure)
+    agent.poll()
+    assert waldur.events[-1]["reasonCode"] == "precondition-failed"
     assert boxes[0].made == []

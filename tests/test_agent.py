@@ -12,7 +12,7 @@ import httpx
 from waldur_site_agent_drim import agent as agent_module
 from waldur_site_agent_drim import api as api_module
 from waldur_site_agent_drim import cloud as cloud_module
-from waldur_site_agent_drim.config import AgentConfig, RbdConfig, StoreConfig
+from waldur_site_agent_drim.config import AgentConfig, OpenStackConfig, RbdConfig, StoreConfig
 
 TASK = "0123456789abcdef0123456789abcdef"
 
@@ -119,6 +119,13 @@ class FakeCloud:
         self.stopped, self.started = [], []
         self.fail_download = False
         self.counter = 0
+        self.foreign = set()  # ids that belong to another project
+
+    def volume_project(self, volume_id):
+        return "p-other" if volume_id in self.foreign else "p-sys"
+
+    def server_project(self, server_id):
+        return "p-other" if server_id in self.foreign else "p-sys"
 
     def _id(self, kind):
         self.counter += 1
@@ -168,6 +175,7 @@ def setup():
     config = AgentConfig(
         waldur_api_url="http://waldur/api/",
         waldur_api_token="t",
+        openstack=OpenStackConfig(allowed_projects=["p-sys"]),
         stores=[
             StoreConfig(
                 uuid="st1",
@@ -495,3 +503,30 @@ def test_a_store_without_a_configured_endpoint_is_refused(setup):
     agent.poll()
     assert waldur.events[-1]["reasonCode"] == "precondition-failed"
     assert s3_args == [] and clouds == []
+
+
+@pytest.mark.parametrize("foreign", ["vol-db-data", "server-web-1"])
+def test_a_volume_or_server_of_another_project_is_refused_untouched(setup, foreign):
+    make, s3, clouds, _ = setup
+
+    def cloud_factory(name):
+        clouds.append(FakeCloud(name))
+        clouds[-1].foreign.add(foreign)
+        return clouds[-1]
+
+    agent, waldur = make(command(requested="quiesced"))
+    agent.cloud_factory = cloud_factory
+    agent.poll()
+    assert waldur.events[-1]["reasonCode"] == "precondition-failed"
+    cloud = clouds[0]
+    assert cloud.made == [] and cloud.stopped == [] and cloud.started == []
+    assert s3.objects == {}
+
+
+def test_without_allowed_projects_backups_are_refused(setup):
+    make, _, clouds, _ = setup
+    agent, waldur = make()
+    agent.config.openstack.allowed_projects = []
+    agent.poll()
+    assert waldur.events[-1]["reasonCode"] == "precondition-failed"
+    assert clouds[0].made == []
