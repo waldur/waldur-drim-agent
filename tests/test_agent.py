@@ -15,6 +15,20 @@ from waldur_site_agent_drim import cloud as cloud_module
 from waldur_site_agent_drim.config import AgentConfig, OpenStackConfig, RbdConfig, StoreConfig
 
 TASK = "0123456789abcdef0123456789abcdef"
+# Cinder ids, as the rbd command line requires.
+VOL_WEB = "11111111-1111-4111-8111-111111111111"
+VOL_DB_ROOT = "22222222-2222-4222-8222-222222222222"
+VOL_DB_DATA = "33333333-3333-4333-8333-333333333333"
+SNAPSHOT_IDS = [f"aaaaaaa{n}-aaaa-4aaa-8aaa-aaaaaaaaaaaa" for n in range(1, 10)]
+
+
+def rbd_command():
+    cmd = command()
+    ids = {"vol-web": VOL_WEB, "vol-db-root": VOL_DB_ROOT, "vol-db-data": VOL_DB_DATA}
+    for component in cmd["manifest"]["spec"]["components"]:
+        for volume in component["source"]["volumes"]:
+            volume["id"] = ids[volume["id"]]
+    return cmd
 
 
 def component(name, boot_order, volumes, requested="crash"):
@@ -130,6 +144,8 @@ class FakeCloud:
     def _id(self, kind):
         self.counter += 1
         value = f"{kind}-{self.counter}"
+        if kind == "snapshot":
+            value = SNAPSHOT_IDS[self.counter - 1]
         self.made.append(value)
         return value
 
@@ -388,21 +404,21 @@ def test_rbd_reads_the_cinder_snapshot_without_temporaries(setup, monkeypatch):
     make, s3, clouds, _ = setup
     FakeProcess.calls = []
     monkeypatch.setattr(cloud_module.subprocess, "Popen", FakeProcess)
-    agent, waldur = make(rbd=RbdConfig(pool="volumes", command=["ssh", "ctrl", "rbd"], mode="export"))
+    agent, waldur = make(rbd_command(), rbd=RbdConfig(pool="volumes", command=["ssh", "ctrl", "rbd"], mode="export"))
     agent.poll()
     assert events(waldur)[-1] == "completed"
     assert FakeProcess.calls[0] == [
-        "ssh", "ctrl", "rbd", "export", "--no-progress", "volumes/volume-vol-web@snapshot-snapshot-1", "-",
+        "ssh", "ctrl", "rbd", "export", "--no-progress", f"volumes/volume-{VOL_WEB}@snapshot-{SNAPSHOT_IDS[0]}", "-",
     ]
     # Only the snapshots were made, and deleted.
     cloud = clouds[0]
-    assert cloud.made == ["snapshot-1", "snapshot-2", "snapshot-3"]
+    assert cloud.made == SNAPSHOT_IDS[:3]
     assert sorted(cloud.deleted) == sorted(cloud.made)
     stored = waldur.events[-2]
     assert stored["capture"]["method"] == "rbd-export"
     prefix = f"sys/{stored['revision']}/"
     raw = gzip.decompress(s3.objects[prefix + "snapshots/vm/db-1/disk-1"])
-    assert raw == b"rbd:volumes/volume-vol-db-data@snapshot-snapshot-3" * 100
+    assert raw == f"rbd:volumes/volume-{VOL_DB_DATA}@snapshot-{SNAPSHOT_IDS[2]}".encode() * 100
     steps = {e["detail"]["step"] for e in waldur.events if "detail" in e}
     assert "preparing" not in steps
 
@@ -422,7 +438,7 @@ def test_rbd_diff_is_the_default_and_stores_raw(setup, monkeypatch):
 
     FakeProcess.calls = []
     monkeypatch.setattr(cloud_module.subprocess, "Popen", DiffProcess)
-    agent, waldur = make(rbd=RbdConfig(command=["rbd"]))
+    agent, waldur = make(rbd_command(), rbd=RbdConfig(command=["rbd"]))
     agent.poll()
     assert events(waldur)[-1] == "completed"
     assert FakeProcess.calls[0][1] == "export-diff"
@@ -437,7 +453,7 @@ def test_a_failed_rbd_export_fails_the_operation_and_cleans_up(setup, monkeypatc
     monkeypatch.setattr(
         cloud_module.subprocess, "Popen", lambda argv, **kw: FakeProcess(argv, fail=True)
     )
-    agent, waldur = make(rbd=RbdConfig(command=["rbd"], mode="export"))
+    agent, waldur = make(rbd_command(), rbd=RbdConfig(command=["rbd"], mode="export"))
     agent.poll()
     assert waldur.events[-1]["reasonCode"] == "internal-error"
     assert sorted(clouds[0].deleted) == sorted(clouds[0].made)
@@ -530,3 +546,36 @@ def test_without_allowed_projects_backups_are_refused(setup):
     agent.poll()
     assert waldur.events[-1]["reasonCode"] == "precondition-failed"
     assert clouds[0].made == []
+
+
+@pytest.mark.parametrize(
+    "hostile",
+    ["vol;touch /tmp/pwned", "$(reboot)", "11111111-1111-4111-8111-111111111111 x", "../../etc"],
+)
+def test_a_hostile_volume_id_never_reaches_rbd(setup, monkeypatch, hostile):
+    make, _, clouds, _ = setup
+    FakeProcess.calls = []
+    monkeypatch.setattr(cloud_module.subprocess, "Popen", FakeProcess)
+    cmd = rbd_command()
+    cmd["manifest"]["spec"]["components"][0]["source"]["volumes"][0]["id"] = hostile
+    agent, waldur = make(cmd, rbd=RbdConfig(command=["ssh", "ceph", "rbd"]))
+    agent.poll()
+    assert waldur.events[-1]["reasonCode"] == "precondition-failed"
+    assert FakeProcess.calls == [] and clouds[0].made == []
+
+
+def test_rbd_arguments_stay_one_shell_token():
+    import shlex
+
+    reader = cloud_module.RbdReader("volumes", ["ssh", "ceph", "rbd"])
+    argv = reader.argv(VOL_WEB, SNAPSHOT_IDS[0])
+    remote = " ".join(argv[2:])  # what ssh hands the remote shell
+    assert shlex.split(remote) == ["rbd", "export-diff", "--no-progress",
+                                   f"volumes/volume-{VOL_WEB}@snapshot-{SNAPSHOT_IDS[0]}", "-"]
+    for bad in ("x; id", "$(id)", "a b"):
+        with pytest.raises(ValueError):
+            reader.argv(bad, SNAPSHOT_IDS[0])
+        with pytest.raises(ValueError):
+            reader.argv(VOL_WEB, bad)
+    with pytest.raises(ValueError):
+        cloud_module.RbdReader("volumes;id", ["rbd"]).argv(VOL_WEB, SNAPSHOT_IDS[0])

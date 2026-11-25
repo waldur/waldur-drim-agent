@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import shlex
 import subprocess
 import threading
 import time
@@ -18,6 +20,18 @@ SERVER_TIMEOUT = 15 * 60
 CHUNK_BYTES = 4 * 1024 * 1024
 
 FAILED = ("error", "ERROR", "killed", "deleted")
+# Cinder volume and snapshot ids, and a Ceph pool name: what may reach the
+# rbd command line, which may run in a remote shell.
+UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+POOL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+
+
+def rbd_id(value: str) -> str:
+    """A Cinder id fit for the rbd command line, else ValueError."""
+    if not UUID.match(str(value)):
+        msg = f"not a Cinder id: {value!r}"
+        raise ValueError(msg)
+    return str(value)
 
 
 class Cloud:
@@ -170,10 +184,18 @@ class RbdReader:
         self.popen = popen or subprocess.Popen
 
     def argv(self, volume_id: str, snapshot_id: str) -> list[str]:
-        """The full command for one snapshot."""
-        spec = f"{self.pool}/volume-{volume_id}@snapshot-{snapshot_id}"
+        """The full command for one snapshot.
+
+        The ids are checked to be UUIDs and every appended argument is
+        shell-quoted, so each stays one token when ``command`` is ssh and a
+        remote shell parses the line.
+        """
+        if not POOL.match(self.pool):
+            msg = f"not a pool name: {self.pool!r}"
+            raise ValueError(msg)
+        spec = f"{self.pool}/volume-{rbd_id(volume_id)}@snapshot-{rbd_id(snapshot_id)}"
         verb = "export-diff" if self.mode == "diff" else "export"
-        return [*self.command, verb, "--no-progress", spec, "-"]
+        return [*self.command, *(shlex.quote(a) for a in (verb, "--no-progress", spec, "-"))]
 
     def chunks(self, volume_id: str, snapshot_id: str) -> Iterator[bytes]:
         """The snapshot's raw bytes; raises if the command fails."""

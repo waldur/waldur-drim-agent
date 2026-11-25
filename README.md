@@ -135,7 +135,36 @@ On the same lab a 10 GiB disk took about 6 minutes through Glance and about
 by about 85% more.
 
 The command can run `rbd` where the agent runs, or on any host that reaches
-the Ceph monitors and OSDs. On a TripleO overcloud the director usually does
+the Ceph monitors and OSDs. The agent checks that the volume and snapshot ids
+are Cinder UUIDs (a backup whose manifest names anything else is refused
+before it starts) and shell-quotes every argument it appends, so each stays
+one token when ssh hands the line to a remote shell.
+
+On the Ceph host, pin the key to the one thing it may do with a
+`ForceCommand` wrapper, so even a compromised agent cannot run anything else
+there. In `~drim/.ssh/authorized_keys`:
+
+```text
+command="/usr/local/bin/drim-rbd-export",restrict ssh-ed25519 AAAA… drim-agent
+```
+
+and `/usr/local/bin/drim-rbd-export`:
+
+```sh
+#!/bin/sh
+# Allow only: rbd export|export-diff --no-progress <pool>/volume-<uuid>@snapshot-<uuid> -
+set -f
+set -- $SSH_ORIGINAL_COMMAND
+u='[0-9a-f]\{8\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{12\}'
+[ "$#" -eq 5 ] || exit 1
+case "$2" in export|export-diff) ;; *) exit 1 ;; esac
+[ "$3" = "--no-progress" ] && [ "$5" = "-" ] || exit 1
+echo "$4" | grep -qx "volumes/volume-$u@snapshot-$u" || exit 1
+exec rbd --id drim "$2" --no-progress "$4" -
+```
+
+with `command: [ssh, -o, BatchMode=yes, drim@ceph-client-host, rbd]` in the
+agent's `rbd` settings (the first word is ignored by the wrapper). On a TripleO overcloud the director usually does
 not; controllers and computes do.
 
 > **The Ceph account MUST be read-only.** A backup only reads, so give it

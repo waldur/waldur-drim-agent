@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from waldur_site_agent_drim import package
-from waldur_site_agent_drim.cloud import Cloud, RbdReader
+from waldur_site_agent_drim.cloud import Cloud, RbdReader, rbd_id
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +111,7 @@ class Backup:
             if len(volumes) != len(component["disks"]):
                 msg = f"{component['name']}: the volumes do not match the disks"
                 raise Precondition(msg)
-            result.append((component, [volume["id"] for volume in volumes]))
+            result.append((component, [str(volume.get("id") or "") for volume in volumes]))
         if not result:
             msg = "the manifest has no VM to capture"
             raise Precondition(msg)
@@ -285,6 +285,15 @@ class Backup:
         images: list[str] = []
         stopped: list[tuple[str, int]] = []
         cloud = self.cloud
+        if self.rbd is not None:
+            # The ids reach the rbd command line, maybe a remote shell.
+            for component, volume_ids in vms:
+                for volume_id in volume_ids:
+                    try:
+                        rbd_id(volume_id)
+                    except ValueError as e:
+                        msg = f"{component['name']}: a volume id is not a Cinder id"
+                        raise Precondition(msg) from e
         self._check_projects(vms)
         try:
             # --- snapshot: all of them together, as close in time as possible

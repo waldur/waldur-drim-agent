@@ -10,6 +10,8 @@ from waldur_site_agent_drim import package, rbddiff
 from waldur_site_agent_drim.cloud import RbdReader
 
 MiB = 1024 * 1024
+VOL = "11111111-1111-4111-8111-111111111111"
+SNAP = "aaaaaaa1-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 
 
 def diff_stream(size, extents, from_snap=None, end=True):
@@ -87,15 +89,15 @@ def test_the_reader_runs_export_diff_and_yields_raw():
         return Process(diff_stream(4 * MiB, extents))
 
     reader = RbdReader("volumes", ["ssh", "ctrl", "rbd --id drim"], popen=popen)
-    raw = b"".join(reader.chunks("vol", "snap"))
-    assert calls == [["ssh", "ctrl", "rbd --id drim", "export-diff", "--no-progress", "volumes/volume-vol@snapshot-snap", "-"]]
+    raw = b"".join(reader.chunks(VOL, SNAP))
+    assert calls == [["ssh", "ctrl", "rbd --id drim", "export-diff", "--no-progress", f"volumes/volume-{VOL}@snapshot-{SNAP}", "-"]]
     assert raw == raw_of(4 * MiB, extents)
 
 
 def test_export_mode_passes_the_bytes_through():
     reader = RbdReader("volumes", ["rbd"], mode="export", popen=lambda argv, **kw: Process(b"raw" * 10))
-    assert reader.argv("v", "s")[1] == "export"
-    assert b"".join(reader.chunks("v", "s")) == b"raw" * 10
+    assert reader.argv(VOL, SNAP)[1] == "export"
+    assert b"".join(reader.chunks(VOL, SNAP)) == b"raw" * 10
 
 
 def test_a_failing_rbd_is_an_error_with_its_message():
@@ -104,7 +106,7 @@ def test_a_failing_rbd_is_an_error_with_its_message():
         popen=lambda argv, **kw: Process(b"", code=2, stderr=b"rbd: error opening image"),
     )
     with pytest.raises(RuntimeError, match="error opening image"):
-        b"".join(reader.chunks("v", "s"))
+        b"".join(reader.chunks(VOL, SNAP))
 
 
 class SlowS3:
