@@ -549,3 +549,27 @@ def test_a_target_connection_scoped_elsewhere_writes_nothing(setup):
     agent.poll()
     assert waldur.events[-1]["reasonCode"] == "precondition-failed"
     assert boxes[0].made == []
+
+
+def test_a_hostile_revision_or_index_path_is_refused_before_anything_is_made(setup):
+    make, boxes, _, stored = setup
+    agent, waldur = make(gates=[])
+    waldur._command["parameters"]["revision"] = "../../other/2026-01-01T00-00-00Z"
+    agent.poll()
+    assert waldur.events[-1]["reasonCode"] == "precondition-failed"
+    assert boxes[-1].made == []
+    s3 = agent.s3_factory()
+    key = f"sys/{stored['revision']}/index.json"
+    original = s3.objects[key]
+    index = json.loads(original)
+    index["artifacts"]["../escape"] = {"sizeBytes": 1, "sha256": "0" * 64, "compression": "none"}
+    s3.objects[key] = json.dumps(index).encode()
+    try:
+        agent, waldur = make(gates=[])
+        waldur._command["parameters"].pop("indexChecksum")
+        agent.poll()
+    finally:
+        s3.objects[key] = original
+    assert waldur.events[-1]["reasonCode"] == "validation-failed"
+    assert waldur.events[-1]["detail"] == {"artifact": "index.json"}
+    assert boxes[-1].made == []

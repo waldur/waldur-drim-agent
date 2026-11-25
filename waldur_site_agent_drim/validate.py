@@ -578,6 +578,9 @@ class Restore:
     def _revision(self, reader: package.PackageReader) -> str:
         wanted = (self.command.get("parameters") or {}).get("revision")
         if wanted:
+            if not package.is_revision(wanted):
+                msg = "the command names a revision that is not a revision name"
+                raise Precondition(msg)
             return str(wanted)
         # The newest complete one: a revision being written has no index yet.
         for revision in reversed(reader.revisions()):
@@ -970,6 +973,12 @@ class Validation(Restore):
         artifacts = index.get("artifacts") or {}
         small = {p: e for p, e in artifacts.items() if e.get("compression", "none") == "none"}
         bad = []
+        named = [p for p in artifacts if package.is_artifact_path(p)]
+        if len(named) != len(artifacts):
+            # An index naming a path outside the package is not read from.
+            bad.append("index.json")
+            self.artifacts.append({"path": "index.json", "verdict": FAILED})
+            small = {p: e for p, e in small.items() if p in named}
         for number, (path, entry) in enumerate(sorted(small.items())):
             self.check_abort()
             self._progress(
@@ -1044,8 +1053,8 @@ class Validation(Restore):
         for component in self._vms(manifest):
             for index in range(len(component.get("disks") or [])):
                 path = f"snapshots/vm/{component['name']}/disk-{index}"
-                if path not in artifacts:
-                    missing.append(path)
+                if path not in artifacts or not package.is_artifact_path(path):
+                    missing.append(path if package.is_artifact_path(path) else "manifest.yaml")
         return missing
 
     def _skip_rest(self, manifest: Optional[dict[str, Any]], from_level: int) -> None:

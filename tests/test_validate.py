@@ -858,3 +858,50 @@ def test_hostile_manifest_values_never_reach_a_script(setup):
         for bad in HOSTILE:
             assert bad not in script, (bad, script)
         assert subprocess.run(["bash", "-n"], input=script.encode(), check=False).returncode == 0
+
+
+@pytest.mark.parametrize("revision", ["../../other-system/2026-01-01T00-00-00Z", "2026-01-01T00-00-00Z/../x", "latest"])
+def test_a_revision_that_is_not_a_timestamp_is_refused(setup, revision):
+    make, s3, boxes, _, _ = setup
+    read = []
+    original = s3.get_object
+    s3.get_object = lambda Bucket, Key: read.append(Key) or original(Bucket, Key)
+    agent, waldur = make(parameters={"revision": revision})
+    agent.poll()
+    assert waldur.events[-1]["reasonCode"] == "precondition-failed"
+    assert read == [] and boxes[-1].made == []
+
+
+def test_an_index_naming_a_path_outside_the_package_restores_nothing(setup):
+    make, s3, boxes, stored, _ = setup
+    key = f"sys/{stored['revision']}/index.json"
+    index = json.loads(s3.objects[key])
+    index["artifacts"]["../../other-system/secret"] = {"sizeBytes": 1, "sha256": "0" * 64, "compression": "none"}
+    s3.objects[key] = json.dumps(index).encode()
+    read = []
+    original = s3.get_object
+    s3.get_object = lambda Bucket, Key: read.append(Key) or original(Bucket, Key)
+    agent, waldur = make()
+    agent.poll()
+    assert summary(waldur)["verdict"] == "failed"
+    assert levels(waldur)["package"] == "failed"
+    assert not [k for k in read if ".." in k]
+    assert not [m for m in boxes[-1].made if boxes[-1].kinds[m] in ("volume", "server")]
+    assert ".." not in json.dumps(waldur.events)
+
+
+def test_the_reader_lists_and_reads_only_valid_names():
+    from waldur_site_agent_drim import package
+
+    s3 = ReadableS3()
+    s3.objects["sys/2026-01-01T00-00-00Z/index.json"] = b"{}"
+    s3.objects["sys/..%2fx/index.json"] = b"{}"
+    s3.objects["sys/not-a-revision/index.json"] = b"{}"
+    reader = package.PackageReader(s3, "b", "sys")
+    assert reader.revisions() == ["2026-01-01T00-00-00Z"]
+    for revision, path in [("../x", "index.json"), ("2026-01-01T00-00-00Z", "../index.json"),
+                           ("2026-01-01T00-00-00Z", "/etc/passwd"), ("2026-01-01T00-00-00Z", "a//b")]:
+        with pytest.raises(ValueError):
+            reader.key(revision, path)
+    with pytest.raises(ValueError):
+        package.PackageReader(s3, "b", "../sys")

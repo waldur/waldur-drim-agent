@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import zlib
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -18,6 +19,30 @@ from typing import Any, Optional
 import yaml
 
 PACKAGE_FORMAT_VERSION = "2.0.0"
+# What may become part of an object key: names from Waldur and from a
+# package's own index are checked against these before use.
+REVISION = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z$")
+INFOSYSTEM_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# Segments of letters, digits, dot, dash and underscore, none starting with a
+# dot: no "..", no leading "/", no empty segment.
+ARTIFACT_PATH = re.compile(r"^(?=.{1,255}$)[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$")
+
+
+def is_revision(value: Any) -> bool:
+    """A revision name: a UTC timestamp, ``2026-11-25T04-12-00Z``."""
+    return isinstance(value, str) and bool(REVISION.match(value))
+
+
+def is_artifact_path(value: Any) -> bool:
+    """A path inside a package that cannot leave it."""
+    return isinstance(value, str) and bool(ARTIFACT_PATH.match(value))
+
+
+def _checked(kind: str, value: Any, valid: bool) -> str:
+    if not valid:
+        msg = f"not a valid {kind}: {value!r}"
+        raise ValueError(msg)
+    return str(value)
 # S3's minimum part is 5 MiB; larger parts mean fewer requests.
 PART_SIZE = 64 * 1024 * 1024
 # Parts in flight while the next is read and compressed: memory is about
@@ -149,13 +174,14 @@ class PackageWriter:
     def __init__(self, client: Any, bucket: str, infosystem_id: str, revision: str) -> None:
         """Start an empty revision."""
         self.client, self.bucket = client, bucket
-        self.revision = revision
+        self.revision = _checked("revision", revision, is_revision(revision))
+        infosystem_id = _checked("infosystem id", infosystem_id, bool(INFOSYSTEM_ID.match(str(infosystem_id))))
         self.prefix = f"{infosystem_id}/{revision}/"
         self.artifacts: dict[str, dict[str, Any]] = {}
 
     def key(self, path: str) -> str:
         """The object key of a path in the package."""
-        return self.prefix + path
+        return self.prefix + _checked("artifact path", path, is_artifact_path(path))
 
     def stream(self, path: str) -> StreamedArtifact:
         """A streamed artifact at ``path``; ``add_streamed`` it when done."""
@@ -247,6 +273,7 @@ class PackageReader:
     def __init__(self, client: Any, bucket: str, infosystem_id: str) -> None:
         """The packages under ``<infosystem-id>/``."""
         self.client, self.bucket = client, bucket
+        infosystem_id = _checked("infosystem id", infosystem_id, bool(INFOSYSTEM_ID.match(str(infosystem_id))))
         self.root = f"{infosystem_id}/"
 
     def revisions(self) -> list[str]:
@@ -264,7 +291,7 @@ class PackageReader:
             page = self.client.list_objects_v2(**params)
             for prefix in page.get("CommonPrefixes") or []:
                 name = prefix["Prefix"][len(self.root) :].strip("/")
-                if name:
+                if is_revision(name):
                     found.append(name)
             if not page.get("IsTruncated"):
                 break
@@ -273,7 +300,8 @@ class PackageReader:
 
     def key(self, revision: str, path: str) -> str:
         """The object key of a path in a revision."""
-        return f"{self.root}{revision}/{path}"
+        _checked("revision", revision, is_revision(revision))
+        return f"{self.root}{revision}/{_checked('artifact path', path, is_artifact_path(path))}"
 
     def read(self, revision: str, path: str) -> bytes:
         """A small object, whole."""

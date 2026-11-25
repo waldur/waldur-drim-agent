@@ -477,6 +477,8 @@ class Recovery(Restore):
             raise RecoveryFailed("validation-failed", "index.json does not match its checksum", artifact="index.json")
         index = json.loads(index_bytes)
         artifacts = index.get("artifacts") or {}
+        if not all(package.is_artifact_path(p) for p in artifacts):
+            raise RecoveryFailed("validation-failed", "the index names a path outside the package", artifact="index.json")
         small = sorted((p, e) for p, e in artifacts.items() if e.get("compression", "none") == "none")
         manifest: Optional[dict[str, Any]] = None
         for number, (path, entry) in enumerate(small):
@@ -501,6 +503,10 @@ class Recovery(Restore):
         for component in self._vms(manifest):
             for number in range(len(component.get("disks") or [])):
                 path = f"snapshots/vm/{component['name']}/disk-{number}"
+                if not package.is_artifact_path(path):
+                    raise RecoveryFailed(
+                        "validation-failed", "a component name is not usable in a path", artifact="manifest.yaml"
+                    )
                 if path not in artifacts:
                     raise RecoveryFailed("validation-failed", f"{path} is missing", artifact=path)
         return index, manifest
