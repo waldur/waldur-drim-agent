@@ -162,6 +162,16 @@ class RecoveryConfig(BaseModel):
     parallel_restores: Optional[int] = Field(default=None, ge=1, le=32)
 
 
+class OfflineConfig(BaseModel):
+    """Break-glass recovery without Waldur (``waldur_site_drim_agent offline``)."""
+
+    # Fingerprints (``SHA256:<hex>``) of the keys whose signed validation
+    # reports may vouch for a package's index when no --index-sha256 is given.
+    trusted_report_keys: list[str] = []
+    # Where the local event log and a copy of the recovery report go.
+    log_dir: str = "."
+
+
 class AgentConfig(BaseModel):
     """The whole configuration."""
 
@@ -187,6 +197,7 @@ class AgentConfig(BaseModel):
     # The Ed25519 private key (PEM) that signs each validation report.
     # Without it validations are refused: an unsigned report is no evidence.
     signing_key_path: Optional[str] = None
+    offline: OfflineConfig = OfflineConfig()
 
     def store_for(self, store: dict) -> StoreConfig:
         """The configured credentials for a command's store."""

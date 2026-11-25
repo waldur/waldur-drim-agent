@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from typing import Optional
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -70,6 +71,15 @@ def fingerprint(public_key: Ed25519PublicKey) -> str:
     """A public key's fingerprint, as reports and Waldur show it."""
     raw = public_key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     return "SHA256:" + hashlib.sha256(raw).hexdigest()
+
+
+def pem_fingerprint(public_pem: bytes) -> Optional[str]:
+    """The fingerprint of a PEM public key; None when it is not Ed25519."""
+    try:
+        key = serialization.load_pem_public_key(public_pem)
+    except (ValueError, TypeError):
+        return None
+    return fingerprint(key) if isinstance(key, Ed25519PublicKey) else None
 
 
 def verify(public_pem: bytes, data: bytes, signature: bytes) -> bool:

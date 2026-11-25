@@ -267,6 +267,30 @@ class PackageWriter:
 READ_BYTES = 4 * 1024 * 1024
 
 
+def list_names(client: Any, bucket: str, prefix: str) -> list[str]:
+    """The "directories" directly under ``prefix``."""
+    found: list[str] = []
+    token: Optional[str] = None
+    while True:
+        params: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix, "Delimiter": "/"}
+        if token:
+            params["ContinuationToken"] = token
+        page = client.list_objects_v2(**params)
+        for entry in page.get("CommonPrefixes") or []:
+            name = entry["Prefix"][len(prefix) :].strip("/")
+            if name:
+                found.append(name)
+        if not page.get("IsTruncated"):
+            break
+        token = page.get("NextContinuationToken")
+    return sorted(found)
+
+
+def infosystems(client: Any, bucket: str) -> list[str]:
+    """The infosystems a store holds packages of."""
+    return [n for n in list_names(client, bucket, "") if INFOSYSTEM_ID.match(n)]
+
+
 class PackageReader:
     """Reading back the objects of one infosystem's packages."""
 

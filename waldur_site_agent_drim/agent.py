@@ -21,7 +21,7 @@ from typing import Any, Callable, Optional
 
 from waldur_site_agent_drim import api as api_module
 from waldur_site_agent_drim import config as config_module
-from waldur_site_agent_drim import package, recover, sandbox, signing, validate
+from waldur_site_agent_drim import offline, package, recover, sandbox, signing, validate
 from waldur_site_agent_drim.backup import Aborted, Backup, Precondition
 from waldur_site_agent_drim.cloud import Cloud, RbdReader
 
@@ -352,7 +352,7 @@ def print_fingerprint(config: config_module.AgentConfig) -> int:
 def main(argv: Optional[list[str]] = None) -> int:
     """The ``waldur_site_drim_agent`` command."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("-c", "--config", required=True, help="the agent's YAML configuration")
+    parser.add_argument("-c", "--config", help="the agent's YAML configuration")
     parser.add_argument("--once", action="store_true", help="poll once and exit")
     parser.add_argument(
         "--print-fingerprint",
@@ -364,11 +364,17 @@ def main(argv: Optional[list[str]] = None) -> int:
         "cleanup", help="delete what a validation run left in the validation project"
     )
     cleanup.add_argument("--operation", required=True, help="the operation's UUID")
+    offline.add_parser(commands)
     args = parser.parse_args(argv)
+    if not args.config:
+        parser.error("the configuration (-c) is required")
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
     config = config_module.load(args.config)
+    if args.command == "offline":
+        # Break-glass: the package store only; no Waldur client is made.
+        return offline.main(args, config)
     if args.print_fingerprint:
         return print_fingerprint(config)
     agent = Agent(config)
