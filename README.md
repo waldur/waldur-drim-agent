@@ -346,6 +346,13 @@ chmod 600 /etc/drim-agent/signing.pem
 openssl pkey -in /etc/drim-agent/signing.pem -pubout -out signing.pub
 ```
 
+or let the agent print the fingerprint and public key of its configured
+`signing_key_path`, as Waldur pins them, without contacting Waldur:
+
+```bash
+waldur_site_drim_agent -c drim-agent.yaml --print-fingerprint
+```
+
 Anyone holding the package can check a report without Waldur (OpenSSL 3):
 
 ```bash

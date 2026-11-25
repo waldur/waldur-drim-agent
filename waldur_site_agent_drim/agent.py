@@ -334,11 +334,31 @@ class Agent:
             time.sleep(self.config.poll_interval)
 
 
+def print_fingerprint(config: config_module.AgentConfig) -> int:
+    """Print the signing key's fingerprint and public key; 2 without a usable key."""
+    if not config.signing_key_path:
+        print("no signing_key_path is configured", file=sys.stderr)  # noqa: T201
+        return 2
+    try:
+        signer = signing.Signer.load(config.signing_key_path)
+    except signing.SigningKeyError as e:
+        print(e, file=sys.stderr)  # noqa: T201
+        return 2
+    print(signer.fingerprint())  # noqa: T201
+    print(signer.public_pem().decode(), end="")  # noqa: T201
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     """The ``waldur_site_drim_agent`` command."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("-c", "--config", required=True, help="the agent's YAML configuration")
     parser.add_argument("--once", action="store_true", help="poll once and exit")
+    parser.add_argument(
+        "--print-fingerprint",
+        action="store_true",
+        help="print the fingerprint and public key of signing_key_path, to register in Waldur",
+    )
     commands = parser.add_subparsers(dest="command")
     cleanup = commands.add_parser(
         "cleanup", help="delete what a validation run left in the validation project"
@@ -348,7 +368,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
-    agent = Agent(config_module.load(args.config))
+    config = config_module.load(args.config)
+    if args.print_fingerprint:
+        return print_fingerprint(config)
+    agent = Agent(config)
     if args.command == "cleanup":
         left = agent.cleanup(args.operation.replace("-", ""))
         return 1 if left else 0

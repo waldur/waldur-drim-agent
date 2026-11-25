@@ -929,3 +929,24 @@ def test_the_schema_check_uses_the_configured_schema_not_the_packages(setup, tmp
     agent, waldur = make()
     agent.poll()
     assert verdicts(waldur)["manifest-schema"] == "skipped"
+
+
+def test_print_fingerprint_shows_the_key_to_register_without_contacting_waldur(key_path, tmp_path, capsys, monkeypatch):
+    import yaml
+
+    def no_waldur(*args, **kwargs):
+        raise AssertionError("no Waldur client may be made")
+
+    monkeypatch.setattr(agent_module.api_module, "WaldurDR", no_waldur)
+    path = tmp_path / "agent.yaml"
+    path.write_text(yaml.safe_dump({
+        "waldur_api_url": "http://waldur/api/", "waldur_api_token": "t", "stores": [],
+        "signing_key_path": key_path,
+    }))
+    assert agent_module.main(["-c", str(path), "--print-fingerprint"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    signer = signing.Signer.load(key_path)
+    assert out[0] == signer.fingerprint() and out[0].startswith("SHA256:")
+    assert "BEGIN PUBLIC KEY" in out[1]
+    path.write_text(yaml.safe_dump({"waldur_api_url": "http://w/", "waldur_api_token": "t", "stores": []}))
+    assert agent_module.main(["-c", str(path), "--print-fingerprint"]) == 2
