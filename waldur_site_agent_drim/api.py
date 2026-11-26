@@ -81,7 +81,7 @@ class WaldurDR:
         """Operations waiting for this agent; fetching them claims them (§9.2)."""
         return self._read(
             "infosystem-dr-operations/",
-            params={"executor": "agent", "state": ["PENDING", "RUNNING", "WAITING_INPUT"]},
+            params={"state": ["PENDING", "RUNNING", "WAITING_INPUT"]},
         )
 
     def command(self, uuid: str) -> dict[str, Any]:

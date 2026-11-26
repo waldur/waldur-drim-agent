@@ -8,8 +8,10 @@ Waldur.
 
 ## How it works
 
-1. In Waldur, an infosystem's DR policy uses the **agent** executor and names
-   the agent's user and a package store.
+1. In Waldur, the agent's account is a **DR service** in the infosystem's
+   team, and the infosystem's DR policy names a package store. Waldur runs no
+   DR operation itself: every backup, validation and recovery waits for the
+   agent.
 2. A backup requested in Waldur waits as a `pending` operation. The agent
    polls `/api/infosystem-dr-operations/`. Fetching an operation claims it
    for the agent's user.
