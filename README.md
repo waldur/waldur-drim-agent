@@ -102,7 +102,7 @@ waldur-drim-agent -c drim-agent.yaml --once   # one poll, then exit
 - [Break-glass recovery without Waldur](docs/offline-recovery.md): listing,
   verifying and recovering packages from the store alone
 - [Why an operation failed](docs/failures.md): failure causes and finding an
-  incident in the log; the [protocol proposal](docs/drim-failure-causes.md)
+  incident in the log; the [protocol proposal](https://github.com/waldur/drim-spec/blob/main/proposals/0001-failure-causes.md)
 
 ## Development
 

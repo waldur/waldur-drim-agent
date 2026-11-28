@@ -30,7 +30,7 @@ restarted mid-operation) or `operator-abort` (Ctrl-C in an offline run).
 - `internal-error`: `cloud-api-error`, `quota-exceeded`, `boot-timeout`,
   `boot-failed`, `guest-unreachable`, `image-upload-failed`, `unexpected`
 
-[drim-failure-causes.md](drim-failure-causes.md) describes each one.
+The [failure causes proposal](https://github.com/waldur/drim-spec/blob/main/proposals/0001-failure-causes.md) in the DRIM specification describes each one.
 
 **Finding an incident.** The agent logs every failure at ERROR, with the
 full error and its traceback, under the incident reference the event
