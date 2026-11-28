@@ -10,8 +10,8 @@ import time
 from collections.abc import Iterator
 from typing import Any, Callable, Optional
 
-from waldur_site_agent_drim import rbddiff
-from waldur_site_agent_drim.failures import WaitFailed, WaitTimeout, resource_of
+from waldur_drim_agent import rbddiff
+from waldur_drim_agent.failures import WaitFailed, WaitTimeout, resource_of
 
 POLL_SECONDS = 3
 SNAPSHOT_TIMEOUT = 30 * 60

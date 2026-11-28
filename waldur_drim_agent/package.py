@@ -25,7 +25,9 @@ REVISION = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}Z$")
 INFOSYSTEM_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 # Segments of letters, digits, dot, dash and underscore, none starting with a
 # dot: no "..", no leading "/", no empty segment.
-ARTIFACT_PATH = re.compile(r"^(?=.{1,255}$)[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$")
+ARTIFACT_PATH = re.compile(
+    r"^(?=.{1,255}$)[A-Za-z0-9_-][A-Za-z0-9._-]*(/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$"
+)
 
 
 def is_revision(value: Any) -> bool:
@@ -43,6 +45,8 @@ def _checked(kind: str, value: Any, valid: bool) -> str:
         msg = f"not a valid {kind}: {value!r}"
         raise ValueError(msg)
     return str(value)
+
+
 # S3's minimum part is 5 MiB; larger parts mean fewer requests.
 PART_SIZE = 64 * 1024 * 1024
 # Parts in flight while the next is read and compressed: memory is about
@@ -175,7 +179,9 @@ class PackageWriter:
         """Start an empty revision."""
         self.client, self.bucket = client, bucket
         self.revision = _checked("revision", revision, is_revision(revision))
-        infosystem_id = _checked("infosystem id", infosystem_id, bool(INFOSYSTEM_ID.match(str(infosystem_id))))
+        infosystem_id = _checked(
+            "infosystem id", infosystem_id, bool(INFOSYSTEM_ID.match(str(infosystem_id)))
+        )
         self.prefix = f"{infosystem_id}/{revision}/"
         self.artifacts: dict[str, dict[str, Any]] = {}
 
@@ -310,7 +316,9 @@ class PackageReader:
     def __init__(self, client: Any, bucket: str, infosystem_id: str) -> None:
         """The packages under ``<infosystem-id>/``."""
         self.client, self.bucket = client, bucket
-        infosystem_id = _checked("infosystem id", infosystem_id, bool(INFOSYSTEM_ID.match(str(infosystem_id))))
+        infosystem_id = _checked(
+            "infosystem id", infosystem_id, bool(INFOSYSTEM_ID.match(str(infosystem_id)))
+        )
         self.root = f"{infosystem_id}/"
 
     def revisions(self) -> list[str]:

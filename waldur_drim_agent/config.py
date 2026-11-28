@@ -100,7 +100,15 @@ class ValidationConfig(BaseModel):
     # Seconds the probe keeps trying the run's key on a restored guest.
     guest_access_timeout: int = Field(default=300, ge=30)
     # Login names tried with the run's key, in order.
-    ssh_users: list[str] = ["rocky", "cloud-user", "almalinux", "centos", "ubuntu", "debian", "fedora"]
+    ssh_users: list[str] = [
+        "rocky",
+        "cloud-user",
+        "almalinux",
+        "centos",
+        "ubuntu",
+        "debian",
+        "fedora",
+    ]
     # systemd units that must be active, per component name or "*" for all.
     guest_units: dict[str, list[str]] = {}
     # Addresses a restored VM must not reach (host:port, tcp), beside the
@@ -157,7 +165,15 @@ class RecoveryConfig(BaseModel):
     # Seconds a server has to boot.
     boot_timeout: int = Field(default=600, ge=30)
     # Login names the probe tries on a component a gate is checked from.
-    ssh_users: list[str] = ["rocky", "cloud-user", "almalinux", "centos", "ubuntu", "debian", "fedora"]
+    ssh_users: list[str] = [
+        "rocky",
+        "cloud-user",
+        "almalinux",
+        "centos",
+        "ubuntu",
+        "debian",
+        "fedora",
+    ]
     # Check every disk in full before anything is made (the package is read
     # twice). Without it disks are checked while they restore, and a
     # mismatch tears down what was made.
@@ -169,7 +185,7 @@ class RecoveryConfig(BaseModel):
 
 
 class OfflineConfig(BaseModel):
-    """Break-glass recovery without Waldur (``waldur_site_drim_agent offline``)."""
+    """Break-glass recovery without Waldur (``waldur-drim-agent offline``)."""
 
     # Fingerprints (``SHA256:<hex>``) of the keys whose signed validation
     # reports may vouch for a package's index when no --index-sha256 is given.
@@ -219,7 +235,7 @@ class AgentConfig(BaseModel):
         for candidate in self.stores:
             if not candidate.uuid and candidate.bucket == store.get("bucket"):
                 return candidate
-        from waldur_site_agent_drim.failures import Precondition  # noqa: PLC0415
+        from waldur_drim_agent.failures import Precondition  # noqa: PLC0415
 
         msg = f"No credentials configured for the store {store.get('name')!r}"
         raise Precondition(msg, "store-not-configured", resource="store")

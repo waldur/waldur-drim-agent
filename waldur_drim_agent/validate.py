@@ -60,12 +60,11 @@ from typing import Any, Callable, Optional
 
 import yaml
 
-from waldur_site_agent_drim import package, sandbox
-from waldur_site_agent_drim import failures
-from waldur_site_agent_drim.backup import Aborted, Precondition
-from waldur_site_agent_drim.failures import ValidationFailed
-from waldur_site_agent_drim.gates import BootPlan, Ended, GateWaiter, operation_gates, plan_boot
-from waldur_site_agent_drim.signing import ALGORITHM, Signer
+from waldur_drim_agent import failures, package, sandbox
+from waldur_drim_agent.backup import Aborted, Precondition
+from waldur_drim_agent.failures import ValidationFailed
+from waldur_drim_agent.gates import BootPlan, Ended, GateWaiter, operation_gates, plan_boot
+from waldur_drim_agent.signing import ALGORITHM, Signer
 
 logger = logging.getLogger(__name__)
 
@@ -346,9 +345,11 @@ def ssh_keypair() -> tuple[str, str]:
         serialization.PrivateFormat.OpenSSH,
         serialization.NoEncryption(),
     ).decode()
-    public = key.public_key().public_bytes(
-        serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH
-    ).decode()
+    public = (
+        key.public_key()
+        .public_bytes(serialization.Encoding.OpenSSH, serialization.PublicFormat.OpenSSH)
+        .decode()
+    )
     return private, public + " drim-validation"
 
 
@@ -380,7 +381,7 @@ def tcp_script(host: str, port: int, attempts: int) -> str:
         "r=unreachable\n"
         f"for n in $(seq {int(attempts)}); do\n"
         """  o=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "$h" "$p" 2>&1); c=$?\n"""
-        '  if [ $c -eq 0 ]; then echo open; exit 0; fi\n'
+        "  if [ $c -eq 0 ]; then echo open; exit 0; fi\n"
         '  case "$o" in *refused*) r=refused;; *) [ $c -eq 124 ] && [ $r != refused ] && r=timeout;; esac\n'
         "  sleep 2\n"
         "done\n"
@@ -425,7 +426,7 @@ def isolation_script(addresses: list[str], endpoints: list[str]) -> str:
     tcps = " ".join(checked)
     return (
         "leaks=0\n"
-        f"for a in {pings}; do ping -c1 -W2 \"$a\" >/dev/null 2>&1 && leaks=$((leaks+1)); done\n"
+        f'for a in {pings}; do ping -c1 -W2 "$a" >/dev/null 2>&1 && leaks=$((leaks+1)); done\n'
         f"for e in {tcps}; do\n"
         """  o=$(timeout 5 bash -c 'exec 3<>"/dev/tcp/$0/$1"' "${e%:*}" "${e##*:}" 2>&1); c=$?\n"""
         '  if [ $c -eq 0 ]; then leaks=$((leaks+1)); else case "$o" in *refused*) leaks=$((leaks+1));; esac; fi\n'
@@ -718,7 +719,11 @@ class Restore:
                     if failures.classify(e)[1] in ("unexpected", "cloud-api-error"):
                         msg = f"the upload of {path} broke off {UPLOAD_ATTEMPTS} times"
                         raise failures.Failure(
-                            msg, "image-upload-failed", component=component["name"], artifact=path, resource="image"
+                            msg,
+                            "image-upload-failed",
+                            component=component["name"],
+                            artifact=path,
+                            resource="image",
                         ) from e
                     raise
                 logger.warning(
@@ -795,7 +800,9 @@ class Restore:
         volume_id = self._made(
             "volumes",
             self.box.create_volume(
-                self._volume_name(component["name"], number), images[component["name"], number], size_gib
+                self._volume_name(component["name"], number),
+                images[component["name"], number],
+                size_gib,
             ),
         )
         with self._lock:
@@ -805,7 +812,9 @@ class Restore:
     def _open_group(self) -> str:
         """A group that admits everything, for ports the source left unfiltered."""
         if not self._open_group_id:
-            self._open_group_id = self._made("groups", self.box.create_security_group(self._name("sg", "open")))
+            self._open_group_id = self._made(
+                "groups", self.box.create_security_group(self._name("sg", "open"))
+            )
             for direction in ("ingress", "egress"):
                 for ethertype in ("IPv4", "IPv6"):
                     self.box.add_rule(self._open_group_id, direction=direction, ethertype=ethertype)
@@ -868,7 +877,9 @@ class Restore:
         ram_mib = int(math.ceil(float(requirements.get("memoryGiB") or 0.5) * 1024))
         return self.box.smallest_flavor(cpu, ram_mib)
 
-    def _wait_booted(self, servers: dict[str, str]) -> dict[str, tuple[Optional[str], Optional[str]]]:
+    def _wait_booted(
+        self, servers: dict[str, str]
+    ) -> dict[str, tuple[Optional[str], Optional[str]]]:
         """Each server to ACTIVE and what its console says: booted (PASSED),
         broken (FAILED), or nothing conclusive (None, why)."""
         timeout = self.settings.boot_timeout
@@ -897,7 +908,9 @@ class Restore:
                     results[name] = (PASSED, None)
                 elif state == "failed":
                     results[name] = (FAILED, "boot-failed")
-                elif not text.strip() and now - active_at[name] > min(timeout, SILENT_CONSOLE_SECONDS):
+                elif not text.strip() and now - active_at[name] > min(
+                    timeout, SILENT_CONSOLE_SECONDS
+                ):
                     results[name] = (None, "no-console-output")
                 elif now - started > timeout:
                     results[name] = (None, "no-boot-marker")
@@ -929,7 +942,9 @@ class Validation(Restore, GateWaiter):
     ) -> None:
         """Prepare a run of ``command`` in ``box`` (a ``Sandbox``). A run
         with gates re-reads its command with ``read_command``."""
-        super().__init__(command, box, s3, emit, abort_requested, settings, parallel_restores, sleep)
+        super().__init__(
+            command, box, s3, emit, abort_requested, settings, parallel_restores, sleep
+        )
         # Refused here, before anything is made, when a gate cannot be honoured.
         self.gates = operation_gates(command.get("manifest"), "validate")
         if self.gates and read_command is None:
@@ -1253,13 +1268,17 @@ class Validation(Restore, GateWaiter):
             for name in sorted(groups)
         }
         for name in sorted(groups):
-            self.group_fidelity.append(self._rules(group_ids[name], name, groups[name], group_ids, cidr_map))
+            self.group_fidelity.append(
+                self._rules(group_ids[name], name, groups[name], group_ids, cidr_map)
+            )
         # The control probe: in a group every restored port admits, so it can
         # tell a target that listens from one that is filtered (§8.2a).
         control = self._made("groups", self.box.create_security_group(self._name("sg", "control")))
         for ethertype in ("IPv4", "IPv6"):
             self.box.add_rule(control, direction="egress", ethertype=ethertype)
-        admit = self._made("groups", self.box.create_security_group(self._name("sg", "admit-control")))
+        admit = self._made(
+            "groups", self.box.create_security_group(self._name("sg", "admit-control"))
+        )
         self.box.add_rule(admit, direction="ingress", ethertype="IPv4", remote_group_id=control)
 
         ports: dict[str, list[str]] = {}
@@ -1270,10 +1289,10 @@ class Validation(Restore, GateWaiter):
             ports[name], addresses[name], preserved[name] = [], {}, True
             for number, row in enumerate(interfaces[name]):
                 network_id, subnet_id = networks[row["network"]]
-                captured = next(
-                    (a["ip"] for a in row.get("addresses") or [] if a.get("ip")), None
-                )
-                groups_of_port = [group_ids[g] for g in row.get("securityGroups") or [] if g in group_ids]
+                captured = next((a["ip"] for a in row.get("addresses") or [] if a.get("ip")), None)
+                groups_of_port = [
+                    group_ids[g] for g in row.get("securityGroups") or [] if g in group_ids
+                ]
                 if not row.get("portSecurity", True):
                     # Port security stays on even where the source had it off:
                     # without it a restored guest could take the probe's
@@ -1317,7 +1336,9 @@ class Validation(Restore, GateWaiter):
             disks = [(c, n) for c in vms for n in range(len(c.get("disks") or []))]
             topologies = [c.get("topology") or {} for c in vms]
             interfaces = sum(len(t.get("interfaces") or []) or 1 for t in topologies)
-            networks = {i.get("network") for t in topologies for i in t.get("interfaces") or []} or {"default"}
+            networks = {
+                i.get("network") for t in topologies for i in t.get("interfaces") or []
+            } or {"default"}
             groups = {g["name"]: g for t in topologies for g in t.get("securityGroups") or []}
             rules = sum(len(g.get("rules") or []) for g in groups.values())
             spare = 2
@@ -1371,7 +1392,9 @@ class Validation(Restore, GateWaiter):
                 )
                 servers[name] = self._made("servers", server_id)
             boot.update(self._wait_booted(servers))
-            self._progress("restore", 60 + int(10 * len(boot) / total), itemsDone=len(boot), itemsTotal=total)
+            self._progress(
+                "restore", 60 + int(10 * len(boot) / total), itemsDone=len(boot), itemsTotal=total
+            )
         self._timed_gates(plan.after)
         return boot
 
@@ -1393,7 +1416,9 @@ class Validation(Restore, GateWaiter):
         access: list[dict[str, Any]] = []
         phases: list[list[dict[str, Any]]] = [[], []]
 
-        def add(phase: Optional[int], host: Optional[str], script: str, timeout: int, **info: Any) -> None:
+        def add(
+            phase: Optional[int], host: Optional[str], script: str, timeout: int, **info: Any
+        ) -> None:
             i = len(meta)
             meta[i] = info
             row = {"i": i, "host": host, "script": script, "timeout": timeout, "kind": info["kind"]}
@@ -1424,9 +1449,28 @@ class Validation(Restore, GateWaiter):
             units = list((settings.guest_units or {}).get("*", []))
             units += [u for u in (settings.guest_units or {}).get(name, []) if u not in units]
             for unit in units:
-                add(0, hosts[name], f"systemctl is-active {_unit(unit)}", 30, kind="unit", component=name, unit=unit)
-            expected = sorted(self.volume_gib[(name, n)] * GIB for n in range(len(self._component(vms, name).get("disks") or [])))
-            add(0, hosts[name], "lsblk -b -dn -o SIZE,TYPE", 30, kind="disks", component=name, expected=expected)
+                add(
+                    0,
+                    hosts[name],
+                    f"systemctl is-active {_unit(unit)}",
+                    30,
+                    kind="unit",
+                    component=name,
+                    unit=unit,
+                )
+            expected = sorted(
+                self.volume_gib[(name, n)] * GIB
+                for n in range(len(self._component(vms, name).get("disks") or []))
+            )
+            add(
+                0,
+                hosts[name],
+                "lsblk -b -dn -o SIZE,TYPE",
+                30,
+                kind="disks",
+                component=name,
+                expected=expected,
+            )
             if served[name]:
                 add(
                     0,
@@ -1449,7 +1493,16 @@ class Validation(Restore, GateWaiter):
                     self._add(Check(level, name, SKIPPED, reason="target-not-restored"))
                     continue
                 timeout = int(check.get("timeoutSeconds") or DEFAULT_CHECK_TIMEOUT)
-                add(1, hosts[run_on], str(check["script"]), timeout, kind="script", level=level, name=name, component=run_on)
+                add(
+                    1,
+                    hosts[run_on],
+                    str(check["script"]),
+                    timeout,
+                    kind="script",
+                    level=level,
+                    name=name,
+                    component=run_on,
+                )
                 continue
             if kind not in ("tcp", "http"):
                 self._add(Check(level, name, SKIPPED, reason="unsupported"))
@@ -1474,12 +1527,34 @@ class Validation(Restore, GateWaiter):
                 continue
             ip = addresses[target][shared[0]]
             expect = check.get("expect") or "reachable"
-            info = {"level": level, "name": name, "component": source, "target": target, "port": port, "expect": expect}
+            info = {
+                "level": level,
+                "name": name,
+                "component": source,
+                "target": target,
+                "port": port,
+                "expect": expect,
+            }
             if kind == "http":
                 status = int(check.get("expectStatus") or 200)
-                add(1, runner, http_script(ip, port, path, status, 5), 90, kind="http", status=status, **info)
+                add(
+                    1,
+                    runner,
+                    http_script(ip, port, path, status, 5),
+                    90,
+                    kind="http",
+                    status=status,
+                    **info,
+                )
             else:
-                add(1, runner, tcp_script(ip, port, 10 if expect == "reachable" else 3), 90, kind="tcp", **info)
+                add(
+                    1,
+                    runner,
+                    tcp_script(ip, port, 10 if expect == "reachable" else 3),
+                    90,
+                    kind="tcp",
+                    **info,
+                )
 
         # Isolation: nothing outside the run's networks answers.
         outside = [str(t) for t in (settings.isolation_targets or []) if _endpoint(str(t))]
@@ -1489,12 +1564,24 @@ class Validation(Restore, GateWaiter):
             for row in topology.get("interfaces") or []:
                 sources += [a for a in (row.get("floatingIps") or []) if _address(a)]
                 if settings.addressing != "source":
-                    sources += [a["ip"] for a in row.get("addresses") or [] if _address(a.get("ip"))]
-            sources += [n["gateway"] for n in topology.get("networks") or [] if _address(n.get("gateway"))]
+                    sources += [
+                        a["ip"] for a in row.get("addresses") or [] if _address(a.get("ip"))
+                    ]
+            sources += [
+                n["gateway"] for n in topology.get("networks") or [] if _address(n.get("gateway"))
+            ]
         sources = sorted(set(sources) - {ip for per in addresses.values() for ip in per.values()})
         for name in names:
-            add(1, hosts[name], isolation_script(sources, outside), 120, kind="isolation", component=name,
-                level="connectivity", name=f"isolation {name}")
+            add(
+                1,
+                hosts[name],
+                isolation_script(sources, outside),
+                120,
+                kind="isolation",
+                component=name,
+                level="connectivity",
+                name=f"isolation {name}",
+            )
 
         plan = {
             "users": list(settings.ssh_users),
@@ -1515,8 +1602,10 @@ class Validation(Restore, GateWaiter):
                 found = result(i)
                 reached[info["component"]] = bool(found) and found.get("rc") == 0  # type: ignore[union-attr]
                 reasons[info["component"]] = (
-                    "probe-silent" if not found
-                    else "guest-rejected-key" if found.get("out") == "auth"
+                    "probe-silent"
+                    if not found
+                    else "guest-rejected-key"
+                    if found.get("out") == "auth"
                     else "no-ssh"
                 )
         for name in names:
@@ -1533,7 +1622,15 @@ class Validation(Restore, GateWaiter):
             component = self._component(vms, name)
             if any(n.get("addresses") for n in component.get("networks") or []):
                 mode = "preserve" if network["preserved"].get(name) else "dhcp"
-            self._add(Check("infrastructure", f"vm-running {name}", verdict, mode, **({"reason": reason} if reason else {})))
+            self._add(
+                Check(
+                    "infrastructure",
+                    f"vm-running {name}",
+                    verdict,
+                    mode,
+                    **({"reason": reason} if reason else {}),
+                )
+            )
             self._add(
                 Check(
                     "infrastructure",
@@ -1544,14 +1641,21 @@ class Validation(Restore, GateWaiter):
             )
 
         established: set[tuple[str, int]] = set()
-        judged: list[tuple[dict[str, Any], Optional[dict[str, Any]]]] = [(meta[i], result(i)) for i in sorted(meta)]
+        judged: list[tuple[dict[str, Any], Optional[dict[str, Any]]]] = [
+            (meta[i], result(i)) for i in sorted(meta)
+        ]
         for info, found in judged:
             if info["kind"] == "listening" and found and "rc" in found:
                 open_ports = listening_ports(str(found.get("out") or ""))
                 for port in info["ports"]:
                     if port in open_ports:
                         established.add((info["component"], port))
-            if info["kind"] in ("tcp", "http") and info["expect"] == "reachable" and found and "rc" in found:
+            if (
+                info["kind"] in ("tcp", "http")
+                and info["expect"] == "reachable"
+                and found
+                and "rc" in found
+            ):
                 if self._flow_verdict(info, found) == PASSED:
                     established.add((info["target"], info["port"]))
 
@@ -1572,21 +1676,45 @@ class Validation(Restore, GateWaiter):
             out = str(found.get("out") or "")
             if kind == "unit":
                 good = found.get("rc") == 0 and out.strip() == "active"
-                self._add(Check(level, f"unit {info['component']} {info['unit']}", PASSED if good else FAILED))
+                self._add(
+                    Check(
+                        level,
+                        f"unit {info['component']} {info['unit']}",
+                        PASSED if good else FAILED,
+                    )
+                )
             elif kind == "disks":
                 good = disk_sizes(out) == info["expected"]
-                self._add(Check(level, f"disks {info['component']}", PASSED if good else FAILED, disks=len(info["expected"])))
+                self._add(
+                    Check(
+                        level,
+                        f"disks {info['component']}",
+                        PASSED if good else FAILED,
+                        disks=len(info["expected"]),
+                    )
+                )
             elif kind == "listening":
                 open_ports = listening_ports(out)
                 for port in info["required"]:
                     self._add(
-                        Check(level, f"listening {info['component']}:{port}", PASSED if port in open_ports else FAILED)
+                        Check(
+                            level,
+                            f"listening {info['component']}:{port}",
+                            PASSED if port in open_ports else FAILED,
+                        )
                     )
             elif kind == "isolation":
                 good = out.strip().endswith("leaks=0")
                 self._add(Check(level, info["name"], PASSED if good else FAILED))
             elif kind == "script":
-                self._add(Check(level, info["name"], PASSED if found.get("rc") == 0 else FAILED, exitCode=found.get("rc")))
+                self._add(
+                    Check(
+                        level,
+                        info["name"],
+                        PASSED if found.get("rc") == 0 else FAILED,
+                        exitCode=found.get("rc"),
+                    )
+                )
             elif info["expect"] == "blocked":
                 outcome = out.split()[-1] if out.split() else "none"
                 if outcome == "open":
@@ -1598,7 +1726,14 @@ class Validation(Restore, GateWaiter):
                     verdict, why = INCONCLUSIVE, "listener-not-established"
                 self._add(Check(level, info["name"], verdict, outcome=outcome, reason=why))
             else:
-                self._add(Check(level, info["name"], self._flow_verdict(info, found), outcome=out.split()[-1] if out.split() else "none"))
+                self._add(
+                    Check(
+                        level,
+                        info["name"],
+                        self._flow_verdict(info, found),
+                        outcome=out.split()[-1] if out.split() else "none",
+                    )
+                )
 
         # Level times: the probe's boot and access go to infrastructure, its
         # local checks too; the flows to the levels that had any.
@@ -1674,7 +1809,12 @@ class Validation(Restore, GateWaiter):
             if not self._probe_boot and "DRIM-PROBE" in text:
                 self._probe_boot = time.monotonic() - t0
             results, times, done = read_probe(text)
-            self._progress("verify", 72 + int(24 * len(results) / (rows or 1)), itemsDone=len(results), itemsTotal=rows)
+            self._progress(
+                "verify",
+                72 + int(24 * len(results) / (rows or 1)),
+                itemsDone=len(results),
+                itemsTotal=rows,
+            )
             if done or time.monotonic() > deadline:
                 break
             self.sleep(POLL_SECONDS)
@@ -1727,13 +1867,19 @@ class Validation(Restore, GateWaiter):
             "tornDown": torn_down,
             "isolation": "strict",
             "levels": [
-                {**{k: v for k, v in lv.items() if k != "checks"}, "checks": [c.report() for c in lv["checks"]]}
+                {
+                    **{k: v for k, v in lv.items() if k != "checks"},
+                    "checks": [c.report() for c in lv["checks"]],
+                }
                 for lv in levels
             ],
             "artifacts": sorted(self.artifacts, key=lambda a: a["path"]),
             "securityGroups": self.group_fidelity,
-            "producer": {"name": "waldur-site-agent DRIM service", "version": self.producer_version},
-            "signature": {"algorithm": ALGORITHM, "publicKeyFingerprint": self.signer.fingerprint()},
+            "producer": {"name": "waldur-drim-agent", "version": self.producer_version},
+            "signature": {
+                "algorithm": ALGORITHM,
+                "publicKeyFingerprint": self.signer.fingerprint(),
+            },
         }
         data = json.dumps(report, indent=2, sort_keys=False).encode()
         reader.put(revision, path, data, "application/json")
@@ -1745,7 +1891,11 @@ class Validation(Restore, GateWaiter):
             "executed": executed,
             "checks": [c.summary() for c in self.checks],
             "levels": [
-                {"level": lv["level"], "verdict": lv["verdict"], "durationSeconds": lv["durationSeconds"]}
+                {
+                    "level": lv["level"],
+                    "verdict": lv["verdict"],
+                    "durationSeconds": lv["durationSeconds"],
+                }
                 for lv in levels
             ],
             "cloneSeconds": round(clone_seconds, 1),

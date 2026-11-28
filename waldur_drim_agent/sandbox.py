@@ -24,7 +24,7 @@ import time
 from collections.abc import Iterable
 from typing import Any, Callable, Optional
 
-from waldur_site_agent_drim.failures import TargetUnusable, WaitFailed, WaitTimeout, resource_of
+from waldur_drim_agent.failures import TargetUnusable, WaitFailed, WaitTimeout, resource_of
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +35,17 @@ DELETE_TIMEOUT = 10 * 60
 BUSY_VOLUME = ("in-use", "attaching", "detaching", "reserved", "creating", "downloading")
 # In the order teardown deletes them.
 UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-KINDS = ("servers", "ports", "volumes", "images", "groups", "routers", "networks", "keypairs", "projects")
+KINDS = (
+    "servers",
+    "ports",
+    "volumes",
+    "images",
+    "groups",
+    "routers",
+    "networks",
+    "keypairs",
+    "projects",
+)
 
 
 BASE_TAG = "drim-base"
@@ -520,9 +530,7 @@ class Sandbox:
             self._scope(project_id)
         left = self.leftovers(everything=True)
         left["keypairs"] = [
-            k.name
-            for k in self.conn.compute.keypairs()
-            if k.name.startswith(self.name_prefix)
+            k.name for k in self.conn.compute.keypairs() if k.name.startswith(self.name_prefix)
         ]
         for kind in KINDS[:-1]:
             for resource_id in left[kind]:

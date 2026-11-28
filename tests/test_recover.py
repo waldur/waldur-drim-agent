@@ -4,12 +4,12 @@ import re
 
 import pytest
 
-from waldur_site_agent_drim import agent as agent_module
-from waldur_site_agent_drim import gates as gates_module
-from waldur_site_agent_drim import recover
-from waldur_site_agent_drim import sandbox as sandbox_module
-from waldur_site_agent_drim.backup import Precondition
-from waldur_site_agent_drim.config import (
+from waldur_drim_agent import agent as agent_module
+from waldur_drim_agent import gates as gates_module
+from waldur_drim_agent import recover
+from waldur_drim_agent import sandbox as sandbox_module
+from waldur_drim_agent.backup import Precondition
+from waldur_drim_agent.config import (
     AgentConfig,
     OpenStackConfig,
     RecoveryConfig,
@@ -48,7 +48,13 @@ def package_manifest(gate_check="tcp", gate_from="dr-service"):
 
 
 def gate(gate_id, position, kind, **extra):
-    return {"id": gate_id, "position": position, "kind": kind, "title": f"{kind} {position}", **extra}
+    return {
+        "id": gate_id,
+        "position": position,
+        "kind": kind,
+        "title": f"{kind} {position}",
+        **extra,
+    }
 
 
 class RecoverWaldur(FakeWaldur):
@@ -93,8 +99,14 @@ class RecoverWaldur(FakeWaldur):
         result = super().command(uuid)
         result["state"] = self.state
         result["gates"] = [
-            {"id": g["id"], "position": g["position"], "kind": g["kind"], "state": self.gate_states[g["id"]],
-             "clearedAt": None, **({"level": g["level"]} if g["position"] == "before-level" else {})}
+            {
+                "id": g["id"],
+                "position": g["position"],
+                "kind": g["kind"],
+                "state": self.gate_states[g["id"]],
+                "clearedAt": None,
+                **({"level": g["level"]} if g["position"] == "before-level" else {}),
+            }
             for g in self.listed()
         ]
         return result
@@ -188,7 +200,15 @@ def setup():
         waldur_api_url="http://waldur/api/",
         waldur_api_token="t",
         openstack=OpenStackConfig(allowed_projects=["p-sys"]),
-        stores=[StoreConfig(uuid="st1", bucket="drim-packages", endpoint="http://far:3900", access_key="k", secret_key="s")],
+        stores=[
+            StoreConfig(
+                uuid="st1",
+                bucket="drim-packages",
+                endpoint="http://far:3900",
+                access_key="k",
+                secret_key="s",
+            )
+        ],
         recovery=RecoveryConfig(
             targets={"dr-site": RecoveryTargetConfig(project_id="p-dr", external_network="public")},
             probe_image="Rocky 9",
@@ -212,21 +232,36 @@ def setup():
         clock["now"] += seconds
 
     def make(gates=None, profile="dr-site", configure=None, clear_after=1, state="PENDING"):
-        cmd = command("recover", TASK, {"revision": stored["revision"], "indexChecksum": stored["indexChecksum"]})
+        cmd = command(
+            "recover",
+            TASK,
+            {"revision": stored["revision"], "indexChecksum": stored["indexChecksum"]},
+        )
         if profile:
             cmd["parameters"]["profile"] = profile
         cmd["manifest"] = copy.deepcopy(package_manifest())
-        cmd["manifest"]["spec"]["profiles"] = [{"name": "dr-site", "platform": {"vm": {"provider": "openstack"}}}]
+        cmd["manifest"]["spec"]["profiles"] = [
+            {"name": "dr-site", "platform": {"vm": {"provider": "openstack"}}}
+        ]
         cmd["manifest"]["spec"]["recovery"] = {
             "gates": gates
             if gates is not None
             else [
-                gate(APPROVAL, "before-transfer", "approval", approvalsRequired=2, timeoutSeconds=86400),
+                gate(
+                    APPROVAL,
+                    "before-transfer",
+                    "approval",
+                    approvalsRequired=2,
+                    timeoutSeconds=86400,
+                ),
                 gate(HANDOVER, "before-handover", "manual", timeoutSeconds=3600),
             ]
         }
-        waldur = RecoverWaldur([{"uuid": TASK, "state": state, "last_seq": -1, "operation": "recover"}], cmd,
-                               clear_after)
+        waldur = RecoverWaldur(
+            [{"uuid": TASK, "state": state, "last_seq": -1, "operation": "recover"}],
+            cmd,
+            clear_after,
+        )
 
         def factory(operation, target):
             boxes.append(FakeTarget(operation))
@@ -236,7 +271,12 @@ def setup():
             return boxes[-1]
 
         agent = agent_module.Agent(
-            config, waldur, FakeCloud, lambda *a: s3, recovery_factory=factory, sleep=sleep,
+            config,
+            waldur,
+            FakeCloud,
+            lambda *a: s3,
+            recovery_factory=factory,
+            sleep=sleep,
             clock=lambda: clock["now"],
         )
         return agent, waldur
@@ -265,7 +305,9 @@ def test_a_recovery_waits_at_its_gates_and_hands_the_system_over(setup):
     assert names(waldur)[:2] == ["accepted", "started"]
     assert events[1]["stage"] == "restore"
     assert names(waldur)[-1] == "completed"
-    changes = [(e["state"], e.get("instructionsRef")) for e in events if e["event"] == "state-changed"]
+    changes = [
+        (e["state"], e.get("instructionsRef")) for e in events if e["event"] == "state-changed"
+    ]
     assert changes == [
         ("WAITING_INPUT", f"manifest:gates/{APPROVAL}"),
         ("RUNNING", None),
@@ -280,7 +322,9 @@ def test_a_recovery_waits_at_its_gates_and_hands_the_system_over(setup):
     assert waldur.made_at_event[first_wait + 1][1] == 0
     # The hand-over gate came after every server was up.
     box = boxes[0]
-    handover_wait = [i for i, e in enumerate(events) if e.get("instructionsRef", "").endswith(HANDOVER)][0]
+    handover_wait = [
+        i for i, e in enumerate(events) if e.get("instructionsRef", "").endswith(HANDOVER)
+    ][0]
     assert all(
         sid in box.made[: waldur.made_at_event[handover_wait][1]] for sid in recovered(box).values()
     )
@@ -295,7 +339,11 @@ def test_a_recovery_waits_at_its_gates_and_hands_the_system_over(setup):
     kept |= {g for g, n in box.group_names.items() if n in ("db-tier", "web-tier")}
     kept |= {i for i in box.made if box.kinds.get(i) == "network"}
     assert kept and not kept & set(box.deleted)
-    assert box.networks["backend"] == {"cidr": "10.90.0.0/24", "gateway": "10.90.0.1", "pools": box.pools}
+    assert box.networks["backend"] == {
+        "cidr": "10.90.0.0/24",
+        "gateway": "10.90.0.1",
+        "pools": box.pools,
+    }
     assert box.routers[0][1] == "public"
     assert box.interfaces == [(box.routers[0][0], "subnet-x")]
     assert all(v["volumes"] for v in box.servers.values() if not v["user_data"])
@@ -337,14 +385,26 @@ def test_events_carry_no_ids_or_addresses(setup):
         if event["event"] == "progress":
             assert event["stage"] in ("restore", "verify", "cleanup")
             assert set(event.get("detail", {})) <= {
-                "component", "artifact", "step", "bytesDone", "bytesTotal", "itemsDone", "itemsTotal",
+                "component",
+                "artifact",
+                "step",
+                "bytesDone",
+                "bytesTotal",
+                "itemsDone",
+                "itemsTotal",
             }
             assert event.get("detail", {}).get("step", "reading") in (
-                "preparing", "reading", "stored", "finalizing", "booting", "waiting",
+                "preparing",
+                "reading",
+                "stored",
+                "finalizing",
+                "booting",
+                "waiting",
             )
         if event["event"] == "state-changed":
             assert set(event) - {"protocolVersion", "taskId", "seq", "event", "emittedAt"} <= {
-                "state", "instructionsRef",
+                "state",
+                "instructionsRef",
             }
 
 
@@ -364,7 +424,15 @@ def test_a_gate_that_times_out_stops_the_recovery_and_tears_down(setup):
 def test_an_abort_while_waiting_at_a_gate_tears_down(setup):
     make, boxes, _, _ = setup
     agent, waldur = make(
-        gates=[gate(AFTER_RESTORE, "after-restore", "secret", secrets=["vault-unseal"], confirmationsRequired=2)]
+        gates=[
+            gate(
+                AFTER_RESTORE,
+                "after-restore",
+                "secret",
+                secrets=["vault-unseal"],
+                confirmationsRequired=2,
+            )
+        ]
     )
     waldur.abort_at_gate.add(AFTER_RESTORE)
     agent.poll()
@@ -410,8 +478,13 @@ def test_a_startup_gate_holds_the_dependent_until_its_target_answers(setup):
     assert names(waldur)[-1] == "completed"
     assert state["polls"] > 3
     assert list(recovered(boxes[0])) == ["db-1", "web-1"]
-    waits = [e for e in waldur.events if e["event"] == "progress" and e["stage"] == "verify"
-             and e.get("detail", {}).get("component") == "web-1"]
+    waits = [
+        e
+        for e in waldur.events
+        if e["event"] == "progress"
+        and e["stage"] == "verify"
+        and e.get("detail", {}).get("component") == "web-1"
+    ]
     assert waits
 
 
@@ -441,7 +514,11 @@ def test_a_probe_that_fails_fails_the_gate(setup):
     agent, waldur = make(gates=[], configure=configure)
     agent.poll()
     assert waldur.events[-1]["reasonCode"] == "internal-error"
-    assert refs(waldur.events[-1]) == {"cause": "guest-unreachable", "component": "web-1", "gate": "db-1"}
+    assert refs(waldur.events[-1]) == {
+        "cause": "guest-unreachable",
+        "component": "web-1",
+        "gate": "db-1",
+    }
     assert sorted(boxes[0].deleted) == sorted(boxes[0].made)
 
 
@@ -484,7 +561,10 @@ def test_an_unsupported_startup_gate_is_refused_before_anything_is_made(setup):
     found = package_manifest(gate_check="script")
     with pytest.raises(Precondition):
         recover.startup_gates(found, [c for c in found["spec"]["components"]])
-    assert recover.startup_gates(package_manifest(gate_check="none"), found["spec"]["components"]) == []
+    assert (
+        recover.startup_gates(package_manifest(gate_check="none"), found["spec"]["components"])
+        == []
+    )
 
 
 def test_boot_batches_follow_the_graph_and_refuse_a_cycle():
@@ -498,7 +578,9 @@ def test_boot_batches_follow_the_graph_and_refuse_a_cycle():
 
 def test_malformed_gates_are_refused():
     with pytest.raises(Precondition):
-        recover.recovery_gates({"spec": {"recovery": {"gates": [{"id": "x", "position": "later"}]}}})
+        recover.recovery_gates(
+            {"spec": {"recovery": {"gates": [{"id": "x", "position": "later"}]}}}
+        )
 
 
 def test_an_interrupted_recovery_is_torn_down_and_failed(setup):
@@ -510,11 +592,14 @@ def test_an_interrupted_recovery_is_torn_down_and_failed(setup):
     assert sorted(boxes[0].deleted) == ["fake-network-8", "fake-server-9"]
 
 
-
 def test_a_startup_gate_from_an_earlier_component_runs_there_with_the_runs_key(setup, monkeypatch):
     make, boxes, _, _ = setup
     original = recover.startup_gates
-    monkeypatch.setattr(recover, "startup_gates", lambda found, vms: [{**r, "from": "db-1"} for r in original(found, vms)])
+    monkeypatch.setattr(
+        recover,
+        "startup_gates",
+        lambda found, vms: [{**r, "from": "db-1"} for r in original(found, vms)],
+    )
     agent, waldur = make(gates=[])
     agent.poll()
     assert names(waldur)[-1] == "completed"
@@ -530,7 +615,9 @@ def test_a_startup_gate_from_an_earlier_component_runs_there_with_the_runs_key(s
 def test_the_profile_subnet_renumbers_and_maps_the_rules(setup):
     make, boxes, _, _ = setup
     agent, waldur = make(gates=[])
-    waldur._command["manifest"]["spec"]["profiles"][0]["networks"] = {"backend": {"subnet": "10.42.0.0/24"}}
+    waldur._command["manifest"]["spec"]["profiles"][0]["networks"] = {
+        "backend": {"subnet": "10.42.0.0/24"}
+    }
     agent.poll()
     assert names(waldur)[-1] == "completed"
     box = boxes[0]
@@ -558,7 +645,9 @@ def test_a_startup_gate_on_a_component_that_boots_later_is_refused(setup, monkey
     make, boxes, _, _ = setup
     original = recover.startup_gates
     monkeypatch.setattr(
-        recover, "startup_gates", lambda found, vms: [{**r, "target": "web-1"} for r in original(found, vms)]
+        recover,
+        "startup_gates",
+        lambda found, vms: [{**r, "target": "web-1"} for r in original(found, vms)],
     )
     agent, waldur = make()
     agent.poll()
@@ -611,13 +700,19 @@ def test_no_key_goes_into_a_recovery_with_an_unfiltered_port(setup, monkeypatch)
     s3 = agent.s3_factory()
     backup_command = command("backup", BACKUP_TASK)
     backup_command["manifest"] = package_manifest()
-    backup_command["manifest"]["spec"]["components"][0]["topology"]["interfaces"][0]["portSecurity"] = False
+    backup_command["manifest"]["spec"]["components"][0]["topology"]["interfaces"][0][
+        "portSecurity"
+    ] = False
     time.sleep(1.1)  # a newer revision
     backup = FakeWaldur([{"uuid": BACKUP_TASK, "state": "PENDING", "last_seq": -1}], backup_command)
     agent_module.Agent(config, backup, FakeCloud, lambda *a: s3).poll()
     revision = backup.events[-2]["revision"]
     original = recover.startup_gates
-    monkeypatch.setattr(recover, "startup_gates", lambda found, vms: [{**r, "from": "db-1"} for r in original(found, vms)])
+    monkeypatch.setattr(
+        recover,
+        "startup_gates",
+        lambda found, vms: [{**r, "from": "db-1"} for r in original(found, vms)],
+    )
     agent, waldur = make(gates=[])
     waldur._command["parameters"] = {"revision": revision, "profile": "dr-site"}
     agent.poll()
@@ -629,7 +724,7 @@ def test_no_key_goes_into_a_recovery_with_an_unfiltered_port(setup, monkeypatch)
 
 
 def test_waldur_down_while_waiting_at_a_gate_does_not_fail_the_recovery(setup):
-    from waldur_site_agent_drim.api import Unavailable
+    from waldur_drim_agent.api import Unavailable
 
     make, boxes, _, _ = setup
     agent, waldur = make(clear_after=1)
@@ -655,7 +750,7 @@ def test_a_copy_of_another_revision_is_refused(setup):
     s3 = agent.s3_factory()
     old = f"sys/{stored['revision']}/"
     for key in [k for k in s3.objects if k.startswith(old)]:
-        s3.objects["sys/2027-01-01T00-00-00Z/" + key[len(old):]] = s3.objects[key]
+        s3.objects["sys/2027-01-01T00-00-00Z/" + key[len(old) :]] = s3.objects[key]
     waldur._command["parameters"]["revision"] = "2027-01-01T00-00-00Z"  # same indexChecksum
     agent.poll()
     assert waldur.events[-1]["reasonCode"] == "validation-failed"
@@ -676,7 +771,10 @@ def test_verify_first_checks_every_disk_before_anything_is_made(setup):
     finally:
         config.recovery.verify_first = False
     assert waldur.events[-1]["reasonCode"] == "validation-failed"
-    assert refs(waldur.events[-1]) == {"cause": "artifact-mismatch", "artifact": "snapshots/vm/db-1/disk-1"}
+    assert refs(waldur.events[-1]) == {
+        "cause": "artifact-mismatch",
+        "artifact": "snapshots/vm/db-1/disk-1",
+    }
     assert "state-changed" not in names(waldur)  # nobody was asked to clear a gate
     assert boxes[-1].made == []
     # Without it, the restore catches the disk and tears down.
@@ -701,9 +799,15 @@ def test_images_that_volumes_clone_from_are_kept_as_named_bases(setup, caplog):
     assert names(waldur)[-1] == "completed"
     box = boxes[0]
     images = [i for i in box.made if box.kinds.get(i) == "image"]
-    assert sorted(box.kept.values()) == ["db-1-disk-0-base", "db-1-disk-1-base", "web-1-disk-0-base"]
+    assert sorted(box.kept.values()) == [
+        "db-1-disk-0-base",
+        "db-1-disk-1-base",
+        "web-1-disk-0-base",
+    ]
     assert set(box.kept) == set(images) and not set(images) & set(box.deleted)
-    assert not [r for r in caplog.records if r.levelno >= logging.WARNING and "image" in r.getMessage()]
+    assert not [
+        r for r in caplog.records if r.levelno >= logging.WARNING and "image" in r.getMessage()
+    ]
     assert "drimr-" not in json.dumps(waldur.events)
     done = [r.getMessage() for r in caplog.records if "completed: recovered" in r.getMessage()][0]
     assert "web-1-disk-0-base" in done
@@ -720,7 +824,9 @@ def test_a_missing_target_names_the_profile(setup):
 
 def test_a_gate_waldur_never_settles_times_out_by_the_agents_backstop(setup):
     make, boxes, _, _ = setup
-    agent, waldur = make(gates=[gate(APPROVAL, "before-transfer", "approval", timeoutSeconds=60)], clear_after=10**9)
+    agent, waldur = make(
+        gates=[gate(APPROVAL, "before-transfer", "approval", timeoutSeconds=60)], clear_after=10**9
+    )
     agent.poll()
     event = waldur.events[-1]
     assert event["reasonCode"] == "input-timeout"
@@ -729,7 +835,7 @@ def test_a_gate_waldur_never_settles_times_out_by_the_agents_backstop(setup):
 
 
 def test_a_server_that_never_becomes_active_is_a_boot_timeout(setup, monkeypatch):
-    from waldur_site_agent_drim import validate as validate_module
+    from waldur_drim_agent import validate as validate_module
 
     make, boxes, config, _ = setup
     monkeypatch.setattr(validate_module.time, "monotonic", iter(range(0, 10**9, 400)).__next__)
@@ -757,8 +863,17 @@ def lab_shape(jump=False, roles=True):
     ]
     role = {"db": "database", "app": "application", "web": "web", "bastion": "access"}
     relationships = [
-        {"from": "app", "to": "db", "type": "depends-on",
-         "startupGate": {"check": "tcp", "from": "dr-service", "target": "db:5432", "timeoutSeconds": 600}},
+        {
+            "from": "app",
+            "to": "db",
+            "type": "depends-on",
+            "startupGate": {
+                "check": "tcp",
+                "from": "dr-service",
+                "target": "db:5432",
+                "timeoutSeconds": 600,
+            },
+        },
         {"from": "web", "to": "app", "type": "depends-on"},
         {"from": "bastion", "to": "app", "type": "depends-on"},
         {"from": "bastion", "to": "web", "type": "depends-on"},
@@ -818,7 +933,9 @@ def timeline_of(make, revision, gates):
     return agent, waldur, timeline
 
 
-def test_before_applications_falls_after_the_database_and_before_the_application_tier(setup, caplog):
+def test_before_applications_falls_after_the_database_and_before_the_application_tier(
+    setup, caplog
+):
     make, boxes, config, _ = setup
     agent, _ = make(gates=[])
     revision = back_up(config, agent.s3_factory(), lab_shape())
@@ -827,7 +944,9 @@ def test_before_applications_falls_after_the_database_and_before_the_application
     agent.poll()
     assert names(waldur)[-1] == "completed"
     assert timeline == ["db", "WAITING_INPUT", "RUNNING", "app", "web", "bastion"]
-    steps = {e["detail"].get("step") for e in waldur.events if e["event"] == "progress" and "detail" in e}
+    steps = {
+        e["detail"].get("step") for e in waldur.events if e["event"] == "progress" and "detail" in e
+    }
     assert "booting" in steps
     assert "manifest has no component roles" not in caplog.text
 

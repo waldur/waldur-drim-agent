@@ -7,10 +7,10 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from waldur_site_agent_drim import validate as validate_module
-from waldur_site_agent_drim import agent as agent_module
-from waldur_site_agent_drim import signing, validate
-from waldur_site_agent_drim.config import AgentConfig, OpenStackConfig, StoreConfig, ValidationConfig
+from waldur_drim_agent import agent as agent_module
+from waldur_drim_agent import signing, validate
+from waldur_drim_agent import validate as validate_module
+from waldur_drim_agent.config import AgentConfig, OpenStackConfig, StoreConfig, ValidationConfig
 
 from .test_agent import FakeCloud, FakeS3, FakeWaldur
 
@@ -24,7 +24,11 @@ def vm(name, boot_order, volumes, ip, group):
         "type": "vm",
         "requirements": {"cpu": 2, "memoryGiB": 4},
         "disks": [
-            {"name": "root" if i == 0 else f"data-{i - 1}", "role": "system" if i == 0 else "data", "sizeGiB": 1}
+            {
+                "name": "root" if i == 0 else f"data-{i - 1}",
+                "role": "system" if i == 0 else "data",
+                "sizeGiB": 1,
+            }
             for i in range(len(volumes))
         ],
         "networks": [{"name": "backend", "addresses": {"mode": "static-remap"}}],
@@ -43,15 +47,30 @@ def vm(name, boot_order, volumes, ip, group):
                 {
                     "name": "db-tier",
                     "rules": [
-                        {"direction": "ingress", "protocol": "tcp", "ports": "5432", "remoteRef": "web-tier"},
-                        {"direction": "ingress", "protocol": "tcp", "ports": "22", "remote": "192.0.2.0/24"},
+                        {
+                            "direction": "ingress",
+                            "protocol": "tcp",
+                            "ports": "5432",
+                            "remoteRef": "web-tier",
+                        },
+                        {
+                            "direction": "ingress",
+                            "protocol": "tcp",
+                            "ports": "22",
+                            "remote": "192.0.2.0/24",
+                        },
                         {"direction": "egress", "protocol": "any", "remote": "0.0.0.0/0"},
                     ],
                 },
                 {
                     "name": "web-tier",
                     "rules": [
-                        {"direction": "ingress", "protocol": "tcp", "ports": "80", "remote": "10.90.0.0/24"},
+                        {
+                            "direction": "ingress",
+                            "protocol": "tcp",
+                            "ports": "80",
+                            "remote": "10.90.0.0/24",
+                        },
                         {"direction": "egress", "protocol": "any", "remote": "0.0.0.0/0"},
                     ],
                 },
@@ -72,7 +91,10 @@ def manifest(application=None):
         {"name": "package", "checks": [{"type": "checksum"}, {"type": "manifest-schema"}]},
         {
             "name": "infrastructure",
-            "checks": [{"type": "vm-running", "target": "db-1"}, {"type": "vm-running", "target": "web-1"}],
+            "checks": [
+                {"type": "vm-running", "target": "db-1"},
+                {"type": "vm-running", "target": "web-1"},
+            ],
         },
         {
             "name": "connectivity",
@@ -136,8 +158,13 @@ class ReadableS3(FakeS3):
         return {"Body": io.BytesIO(self.objects[Key])}
 
     def list_objects_v2(self, Bucket, Prefix, Delimiter, ContinuationToken=None):
-        names = sorted({k[len(Prefix) :].split("/")[0] for k in self.objects if k.startswith(Prefix)})
-        return {"CommonPrefixes": [{"Prefix": f"{Prefix}{n}/"} for n in names], "IsTruncated": False}
+        names = sorted(
+            {k[len(Prefix) :].split("/")[0] for k in self.objects if k.startswith(Prefix)}
+        )
+        return {
+            "CommonPrefixes": [{"Prefix": f"{Prefix}{n}/"} for n in names],
+            "IsTruncated": False,
+        }
 
 
 def plan_of(user_data):
@@ -233,14 +260,20 @@ class FakeSandbox:
         self.volume_gib[volume] = size_gib
         return volume
 
-    def create_server(self, name, flavor_id, ports, volumes=None, image_id=None, user_data=None, key_name=None):
+    def create_server(
+        self, name, flavor_id, ports, volumes=None, image_id=None, user_data=None, key_name=None
+    ):
         if self.fail_server_after is not None and len(self.servers) >= self.fail_server_after:
             raise RuntimeError("nova went away")
         if self.on_server:
             self.on_server()
         server = self._id("server")
         self.servers[server] = {
-            "name": name, "volumes": volumes, "user_data": user_data, "ports": ports, "key_name": key_name,
+            "name": name,
+            "volumes": volumes,
+            "user_data": user_data,
+            "ports": ports,
+            "key_name": key_name,
         }
         return server
 
@@ -269,11 +302,20 @@ class FakeSandbox:
             sizes = [self.volume_gib[v] * 1024**3 for v in server["volumes"]]
             return {"rc": 0, "out": "\n".join(f"{s} disk" for s in sizes) + "\n67108864 rom"}
         if kind == "listening":
-            return {"rc": 0, "out": "\n".join(
-                f"LISTEN 0 128 0.0.0.0:{p} 0.0.0.0:*" for p in sorted(self.listening.get(component, ())))}
+            return {
+                "rc": 0,
+                "out": "\n".join(
+                    f"LISTEN 0 128 0.0.0.0:{p} 0.0.0.0:*"
+                    for p in sorted(self.listening.get(component, ()))
+                ),
+            }
         if kind == "tcp":
             target = next(
-                (c for c, ports in self.listening.items() if row["port"] in ports and f"p={row['port']}\n" in row["script"]),
+                (
+                    c
+                    for c, ports in self.listening.items()
+                    if row["port"] in ports and f"p={row['port']}\n" in row["script"]
+                ),
                 None,
             )
             if row["expect"] == "blocked":
@@ -295,13 +337,23 @@ class FakeSandbox:
         lines = ["Rocky Linux 9", "DRIM-PROBE"]
         for row in plan["access"]:
             ok = self.reachable and self.key_accepted
-            lines.append("DRIM-CHECK " + json.dumps(
-                {"i": row["i"], "rc": 0 if ok else 1, "out": "ok" if ok else ("auth" if self.reachable else "connect")}))
+            lines.append(
+                "DRIM-CHECK "
+                + json.dumps(
+                    {
+                        "i": row["i"],
+                        "rc": 0 if ok else 1,
+                        "out": "ok" if ok else ("auth" if self.reachable else "connect"),
+                    }
+                )
+            )
         lines.append('DRIM-PHASE {"name":"access","seconds":3.5}')
         for number, phase in enumerate(plan["phases"]):
             for row in phase:
                 if row["host"] and not (self.reachable and self.key_accepted):
-                    lines.append("DRIM-CHECK " + json.dumps({"i": row["i"], "skipped": "no-access"}))
+                    lines.append(
+                        "DRIM-CHECK " + json.dumps({"i": row["i"], "skipped": "no-access"})
+                    )
                     continue
                 lines.append("DRIM-CHECK " + json.dumps({"i": row["i"], **self._guest(row)}))
             lines.append(f'DRIM-PHASE {{"name":"phase-{number}","seconds":{number + 1}.0}}')
@@ -338,7 +390,15 @@ def setup(key_path):
         waldur_api_url="http://waldur/api/",
         waldur_api_token="t",
         openstack=OpenStackConfig(allowed_projects=["p-sys"]),
-        stores=[StoreConfig(uuid="st1", bucket="drim-packages", endpoint="http://far:3900", access_key="k", secret_key="s")],
+        stores=[
+            StoreConfig(
+                uuid="st1",
+                bucket="drim-packages",
+                endpoint="http://far:3900",
+                access_key="k",
+                secret_key="s",
+            )
+        ],
         validation=ValidationConfig(probe_image="Rocky 9", probe_flavor="m1.small"),
         signing_key_path=key_path,
     )
@@ -355,7 +415,9 @@ def setup(key_path):
         pass
 
     # A package to validate, made by a backup.
-    backup = FakeWaldur([{"uuid": TASK, "state": "PENDING", "last_seq": -1}], command("backup", TASK))
+    backup = FakeWaldur(
+        [{"uuid": TASK, "state": "PENDING", "last_seq": -1}], command("backup", TASK)
+    )
     agent_module.Agent(config, backup, FakeCloud, lambda *a: s3).poll()
     stored = backup.events[-2]
     assert stored["event"] == "package-stored"
@@ -436,7 +498,9 @@ def test_a_package_restores_into_a_new_tenant_and_passes_all_four_levels(setup):
     assert box.cidr == "10.90.0.0/24"
     assert {"start": "10.90.0.2", "end": "10.90.0.19"} in box.pools
     index = stored["index"]["artifacts"]
-    raw_sizes = sorted(e["uncompressedSizeBytes"] for p, e in index.items() if p.endswith(("disk-0", "disk-1")))
+    raw_sizes = sorted(
+        e["uncompressedSizeBytes"] for p, e in index.items() if p.endswith(("disk-0", "disk-1"))
+    )
     assert sorted(box.uploaded.values()) == raw_sizes
     restored = [s for s in box.servers.values() if not s["user_data"]]
     assert restored[0]["name"].endswith("db-1")
@@ -497,7 +561,9 @@ def test_a_failing_application_check_fails_the_verdict_not_the_operation(setup):
     make, _, boxes, _, _ = setup
 
     def configure(box):
-        box.answer = lambda row, component: {"rc": 0, "out": "500 0"} if row["kind"] == "http" else None
+        box.answer = (
+            lambda row, component: {"rc": 0, "out": "500 0"} if row["kind"] == "http" else None
+        )
 
     agent, waldur = make(configure=configure)
     agent.poll()
@@ -512,7 +578,11 @@ def test_a_failing_script_check_fails(setup):
     make, _, _, _, _ = setup
 
     def configure(box):
-        box.answer = lambda row, component: {"rc": 1, "out": "sha256sum: WARNING"} if row["kind"] == "script" else None
+        box.answer = (
+            lambda row, component: {"rc": 1, "out": "sha256sum: WARNING"}
+            if row["kind"] == "script"
+            else None
+        )
 
     agent, waldur = make(configure=configure)
     agent.poll()
@@ -539,7 +609,9 @@ def test_a_negative_check_that_connects_fails(setup):
     make, _, _, _, _ = setup
 
     def configure(box):
-        box.answer = lambda row, component: {"rc": 0, "out": "open"} if row["kind"] == "tcp" else None
+        box.answer = (
+            lambda row, component: {"rc": 0, "out": "open"} if row["kind"] == "tcp" else None
+        )
 
     agent, waldur = make(configure=configure)
     agent.poll()
@@ -626,7 +698,9 @@ def test_a_restored_vm_reaching_outside_fails_isolation(setup):
 
     def configure(box):
         box.answer = lambda row, component: (
-            {"rc": 0, "out": "leaks=1"} if row["kind"] == "isolation" and component == "web-1" else None
+            {"rc": 0, "out": "leaks=1"}
+            if row["kind"] == "isolation" and component == "web-1"
+            else None
         )
 
     agent, waldur = make(configure=configure)
@@ -646,7 +720,11 @@ def test_a_mid_run_failure_tears_everything_down(setup):
 
     agent, waldur = make(configure=configure)
     agent.poll()
-    assert waldur.events[-1] == {**waldur.events[-1], "event": "failed", "reasonCode": "internal-error"}
+    assert waldur.events[-1] == {
+        **waldur.events[-1],
+        "event": "failed",
+        "reasonCode": "internal-error",
+    }
     box = boxes[0]
     assert box.made
     assert sorted(box.deleted) == sorted(box.made)
@@ -710,11 +788,29 @@ def test_events_carry_no_ids_or_addresses(setup):
     assert "vol-db" not in text
     for event in waldur.events:
         if event["event"] == "progress":
-            assert event["stage"] in ("snapshot", "artifact-capture", "upload", "restore", "verify", "cleanup")
+            assert event["stage"] in (
+                "snapshot",
+                "artifact-capture",
+                "upload",
+                "restore",
+                "verify",
+                "cleanup",
+            )
             assert set(event.get("detail", {})) <= {
-                "component", "artifact", "step", "bytesDone", "bytesTotal", "itemsDone", "itemsTotal",
+                "component",
+                "artifact",
+                "step",
+                "bytesDone",
+                "bytesTotal",
+                "itemsDone",
+                "itemsTotal",
             }
-            assert event.get("detail", {}).get("step", "reading") in ("preparing", "reading", "stored", "finalizing")
+            assert event.get("detail", {}).get("step", "reading") in (
+                "preparing",
+                "reading",
+                "stored",
+                "finalizing",
+            )
 
 
 def test_without_a_signing_key_validation_is_refused(setup):
@@ -803,7 +899,15 @@ HOSTILE = ("reboot", "$(id)", "`id`", ";id", "|id", "&&id")
 
 @pytest.mark.parametrize(
     "value",
-    ["fe80::1%eth0", "fe80::1%$(id)", "1.2.3.4;id", " 1.2.3.4", "1.2.3.4\nid", "-oProxyCommand=id", "::ffff:1.2.3.4%x"],
+    [
+        "fe80::1%eth0",
+        "fe80::1%$(id)",
+        "1.2.3.4;id",
+        " 1.2.3.4",
+        "1.2.3.4\nid",
+        "-oProxyCommand=id",
+        "::ffff:1.2.3.4%x",
+    ],
 )
 def test_only_plain_ip_literals_count_as_addresses(value):
     assert validate._address(value) is None
@@ -823,7 +927,6 @@ def test_script_builders_refuse_hostile_ports_and_paths():
 
 def test_hostile_manifest_values_never_reach_a_script(setup):
     import subprocess
-
     import time
 
     make, s3, boxes, _, config = setup
@@ -832,15 +935,25 @@ def test_hostile_manifest_values_never_reach_a_script(setup):
     def hostile(command):
         for component in command["manifest"]["spec"]["components"]:
             topology = component["topology"]
-            topology["interfaces"][0]["floatingIps"] = ["1.2.3.4;reboot", "fe80::1%`id`", "192.0.2.7"]
+            topology["interfaces"][0]["floatingIps"] = [
+                "1.2.3.4;reboot",
+                "fe80::1%`id`",
+                "192.0.2.7",
+            ]
             topology["networks"][0]["gateway"] = "10.90.0.1$(id)"
         levels = command["manifest"]["spec"]["validation"]["levels"]
-        levels[2]["checks"].append({"type": "tcp", "from": "web-1", "target": "db-1:5432;id", "expect": "reachable"})
-        levels[3]["checks"].append({"type": "http", "target": "web-1:80/x';reboot;'", "expectStatus": 200})
+        levels[2]["checks"].append(
+            {"type": "tcp", "from": "web-1", "target": "db-1:5432;id", "expect": "reachable"}
+        )
+        levels[3]["checks"].append(
+            {"type": "http", "target": "web-1:80/x';reboot;'", "expectStatus": 200}
+        )
         return command
 
     time.sleep(1.1)  # a newer revision than the fixture's
-    backup = FakeWaldur([{"uuid": TASK, "state": "PENDING", "last_seq": -1}], hostile(command("backup", TASK)))
+    backup = FakeWaldur(
+        [{"uuid": TASK, "state": "PENDING", "last_seq": -1}], hostile(command("backup", TASK))
+    )
     agent_module.Agent(config, backup, FakeCloud, lambda *a: s3).poll()
     assert backup.events[-1]["event"] == "completed"
     agent, waldur = make()
@@ -860,7 +973,9 @@ def test_hostile_manifest_values_never_reach_a_script(setup):
         assert subprocess.run(["bash", "-n"], input=script.encode(), check=False).returncode == 0
 
 
-@pytest.mark.parametrize("revision", ["../../other-system/2026-01-01T00-00-00Z", "2026-01-01T00-00-00Z/../x", "latest"])
+@pytest.mark.parametrize(
+    "revision", ["../../other-system/2026-01-01T00-00-00Z", "2026-01-01T00-00-00Z/../x", "latest"]
+)
 def test_a_revision_that_is_not_a_timestamp_is_refused(setup, revision):
     make, s3, boxes, _, _ = setup
     read = []
@@ -876,7 +991,11 @@ def test_an_index_naming_a_path_outside_the_package_restores_nothing(setup):
     make, s3, boxes, stored, _ = setup
     key = f"sys/{stored['revision']}/index.json"
     index = json.loads(s3.objects[key])
-    index["artifacts"]["../../other-system/secret"] = {"sizeBytes": 1, "sha256": "0" * 64, "compression": "none"}
+    index["artifacts"]["../../other-system/secret"] = {
+        "sizeBytes": 1,
+        "sha256": "0" * 64,
+        "compression": "none",
+    }
     s3.objects[key] = json.dumps(index).encode()
     read = []
     original = s3.get_object
@@ -891,7 +1010,7 @@ def test_an_index_naming_a_path_outside_the_package_restores_nothing(setup):
 
 
 def test_the_reader_lists_and_reads_only_valid_names():
-    from waldur_site_agent_drim import package
+    from waldur_drim_agent import package
 
     s3 = ReadableS3()
     s3.objects["sys/2026-01-01T00-00-00Z/index.json"] = b"{}"
@@ -899,8 +1018,12 @@ def test_the_reader_lists_and_reads_only_valid_names():
     s3.objects["sys/not-a-revision/index.json"] = b"{}"
     reader = package.PackageReader(s3, "b", "sys")
     assert reader.revisions() == ["2026-01-01T00-00-00Z"]
-    for revision, path in [("../x", "index.json"), ("2026-01-01T00-00-00Z", "../index.json"),
-                           ("2026-01-01T00-00-00Z", "/etc/passwd"), ("2026-01-01T00-00-00Z", "a//b")]:
+    for revision, path in [
+        ("../x", "index.json"),
+        ("2026-01-01T00-00-00Z", "../index.json"),
+        ("2026-01-01T00-00-00Z", "/etc/passwd"),
+        ("2026-01-01T00-00-00Z", "a//b"),
+    ]:
         with pytest.raises(ValueError):
             reader.key(revision, path)
     with pytest.raises(ValueError):
@@ -915,7 +1038,9 @@ def test_the_schema_check_uses_the_configured_schema_not_the_packages(setup, tmp
     permissive.write_text(json.dumps({"type": "object"}))
     config.schema_path = str(permissive)
     time.sleep(1.1)  # a newer revision, shipping the permissive schema
-    backup = FakeWaldur([{"uuid": TASK, "state": "PENDING", "last_seq": -1}], command("backup", TASK))
+    backup = FakeWaldur(
+        [{"uuid": TASK, "state": "PENDING", "last_seq": -1}], command("backup", TASK)
+    )
     agent_module.Agent(config, backup, FakeCloud, lambda *a: s3).poll()
     revision = backup.events[-2]["revision"]
     assert f"sys/{revision}/representation-info/drim-schema-v1beta1.json" in s3.objects
@@ -931,7 +1056,9 @@ def test_the_schema_check_uses_the_configured_schema_not_the_packages(setup, tmp
     assert verdicts(waldur)["manifest-schema"] == "skipped"
 
 
-def test_print_fingerprint_shows_the_key_to_register_without_contacting_waldur(key_path, tmp_path, capsys, monkeypatch):
+def test_print_fingerprint_shows_the_key_to_register_without_contacting_waldur(
+    key_path, tmp_path, capsys, monkeypatch
+):
     import yaml
 
     def no_waldur(*args, **kwargs):
@@ -939,16 +1066,24 @@ def test_print_fingerprint_shows_the_key_to_register_without_contacting_waldur(k
 
     monkeypatch.setattr(agent_module.api_module, "WaldurDR", no_waldur)
     path = tmp_path / "agent.yaml"
-    path.write_text(yaml.safe_dump({
-        "waldur_api_url": "http://waldur/api/", "waldur_api_token": "t", "stores": [],
-        "signing_key_path": key_path,
-    }))
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "waldur_api_url": "http://waldur/api/",
+                "waldur_api_token": "t",
+                "stores": [],
+                "signing_key_path": key_path,
+            }
+        )
+    )
     assert agent_module.main(["-c", str(path), "--print-fingerprint"]) == 0
     out = capsys.readouterr().out.splitlines()
     signer = signing.Signer.load(key_path)
     assert out[0] == signer.fingerprint() and out[0].startswith("SHA256:")
     assert "BEGIN PUBLIC KEY" in out[1]
-    path.write_text(yaml.safe_dump({"waldur_api_url": "http://w/", "waldur_api_token": "t", "stores": []}))
+    path.write_text(
+        yaml.safe_dump({"waldur_api_url": "http://w/", "waldur_api_token": "t", "stores": []})
+    )
     assert agent_module.main(["-c", str(path), "--print-fingerprint"]) == 2
 
 
@@ -982,7 +1117,10 @@ def test_a_port_the_source_left_unfiltered_keeps_port_security_with_an_open_grou
     open_group = web[1][0]
     rules = [r for g, r in box.rules if g == open_group]
     assert {(r["direction"], r["ethertype"]) for r in rules} == {
-        ("ingress", "IPv4"), ("ingress", "IPv6"), ("egress", "IPv4"), ("egress", "IPv6"),
+        ("ingress", "IPv4"),
+        ("ingress", "IPv6"),
+        ("egress", "IPv4"),
+        ("egress", "IPv6"),
     }
     assert all(set(r) == {"direction", "ethertype"} for r in rules)
 
@@ -991,8 +1129,10 @@ def test_a_copy_of_another_revision_fails_its_identity(setup):
     make, s3, boxes, stored, _ = setup
     old = f"sys/{stored['revision']}/"
     for key in [k for k in s3.objects if k.startswith(old)]:
-        s3.objects["sys/2027-01-01T00-00-00Z/" + key[len(old):]] = s3.objects[key]
-    agent, waldur = make(parameters={"revision": "2027-01-01T00-00-00Z", "indexChecksum": stored["indexChecksum"]})
+        s3.objects["sys/2027-01-01T00-00-00Z/" + key[len(old) :]] = s3.objects[key]
+    agent, waldur = make(
+        parameters={"revision": "2027-01-01T00-00-00Z", "indexChecksum": stored["indexChecksum"]}
+    )
     agent.poll()
     assert verdicts(waldur)["index-checksum"] == "passed"
     assert verdicts(waldur)["index-identity"] == "failed"

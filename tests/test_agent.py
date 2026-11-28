@@ -1,18 +1,16 @@
 import gzip
 import hashlib
+import io
 import json
 
+import httpx
 import pytest
 import yaml
 
-import io
-
-import httpx
-
-from waldur_site_agent_drim import agent as agent_module
-from waldur_site_agent_drim import api as api_module
-from waldur_site_agent_drim import cloud as cloud_module
-from waldur_site_agent_drim.config import AgentConfig, OpenStackConfig, RbdConfig, StoreConfig
+from waldur_drim_agent import agent as agent_module
+from waldur_drim_agent import api as api_module
+from waldur_drim_agent import cloud as cloud_module
+from waldur_drim_agent.config import AgentConfig, OpenStackConfig, RbdConfig, StoreConfig
 
 TASK = "0123456789abcdef0123456789abcdef"
 # Cinder ids, as the rbd command line requires.
@@ -216,7 +214,9 @@ def setup():
     def make(cmd=None, operations=None, rbd=None):
         config.rbd = rbd
         waldur = FakeWaldur(
-            operations if operations is not None else [{"uuid": TASK, "state": "PENDING", "last_seq": -1}],
+            operations
+            if operations is not None
+            else [{"uuid": TASK, "state": "PENDING", "last_seq": -1}],
             cmd or command(),
         )
         return (
@@ -283,7 +283,11 @@ def test_temporaries_are_deleted_when_the_capture_fails(setup, monkeypatch):
     monkeypatch.setattr(FakeCloud, "image_chunks", lambda self, image: iter_fail())
     agent, waldur = make()
     agent.poll()
-    assert waldur.events[-1] == {**waldur.events[-1], "event": "failed", "reasonCode": "internal-error"}
+    assert waldur.events[-1] == {
+        **waldur.events[-1],
+        "event": "failed",
+        "reasonCode": "internal-error",
+    }
     assert sorted(clouds[0].deleted) == sorted(clouds[0].made)
     assert s3.uploads == {}
 
@@ -340,7 +344,11 @@ def test_progress_says_which_disk_and_how_far(setup):
     agent.poll()
     details = [e["detail"] for e in waldur.events if e["event"] == "progress" and "detail" in e]
     # Disks interleave when exported in parallel; each one's own steps are in order.
-    for path in ("snapshots/vm/web-1/disk-0", "snapshots/vm/db-1/disk-0", "snapshots/vm/db-1/disk-1"):
+    for path in (
+        "snapshots/vm/web-1/disk-0",
+        "snapshots/vm/db-1/disk-0",
+        "snapshots/vm/db-1/disk-1",
+    ):
         assert [d["step"] for d in details if d.get("artifact") == path] == [
             "preparing",
             "reading",
@@ -406,11 +414,19 @@ def test_rbd_reads_the_cinder_snapshot_without_temporaries(setup, monkeypatch):
     make, s3, clouds, _ = setup
     FakeProcess.calls = []
     monkeypatch.setattr(cloud_module.subprocess, "Popen", FakeProcess)
-    agent, waldur = make(rbd_command(), rbd=RbdConfig(pool="volumes", command=["ssh", "ctrl", "rbd"], mode="export"))
+    agent, waldur = make(
+        rbd_command(), rbd=RbdConfig(pool="volumes", command=["ssh", "ctrl", "rbd"], mode="export")
+    )
     agent.poll()
     assert events(waldur)[-1] == "completed"
     assert FakeProcess.calls[0] == [
-        "ssh", "ctrl", "rbd", "export", "--no-progress", f"volumes/volume-{VOL_WEB}@snapshot-{SNAPSHOT_IDS[0]}", "-",
+        "ssh",
+        "ctrl",
+        "rbd",
+        "export",
+        "--no-progress",
+        f"volumes/volume-{VOL_WEB}@snapshot-{SNAPSHOT_IDS[0]}",
+        "-",
     ]
     # Only the snapshots were made, and deleted.
     cloud = clouds[0]
@@ -434,7 +450,9 @@ def test_rbd_diff_is_the_default_and_stores_raw(setup, monkeypatch):
             super().__init__(argv)
             stream = bytearray(b"rbd diff v1\n")
             stream += b"s" + (8192 * 4).to_bytes(8, "little")
-            stream += b"w" + (8192).to_bytes(8, "little") + len(payload).to_bytes(8, "little") + payload
+            stream += (
+                b"w" + (8192).to_bytes(8, "little") + len(payload).to_bytes(8, "little") + payload
+            )
             stream += b"e"
             self.stdout = io.BytesIO(bytes(stream))
 
@@ -463,7 +481,11 @@ def test_a_failed_rbd_export_fails_the_operation_and_cleans_up(setup, monkeypatc
 
 
 def test_posting_an_event_is_retried_until_waldur_answers(monkeypatch):
-    answers = [httpx.ConnectError("down"), httpx.Response(502), httpx.Response(200, json={"applied": True})]
+    answers = [
+        httpx.ConnectError("down"),
+        httpx.Response(502),
+        httpx.Response(200, json={"applied": True}),
+    ]
 
     def handler(request):
         answer = answers.pop(0)
@@ -572,8 +594,13 @@ def test_rbd_arguments_stay_one_shell_token():
     reader = cloud_module.RbdReader("volumes", ["ssh", "ceph", "rbd"])
     argv = reader.argv(VOL_WEB, SNAPSHOT_IDS[0])
     remote = " ".join(argv[2:])  # what ssh hands the remote shell
-    assert shlex.split(remote) == ["rbd", "export-diff", "--no-progress",
-                                   f"volumes/volume-{VOL_WEB}@snapshot-{SNAPSHOT_IDS[0]}", "-"]
+    assert shlex.split(remote) == [
+        "rbd",
+        "export-diff",
+        "--no-progress",
+        f"volumes/volume-{VOL_WEB}@snapshot-{SNAPSHOT_IDS[0]}",
+        "-",
+    ]
     for bad in ("x; id", "$(id)", "a b"):
         with pytest.raises(ValueError):
             reader.argv(bad, SNAPSHOT_IDS[0])
@@ -584,8 +611,12 @@ def test_rbd_arguments_stay_one_shell_token():
 
 
 def test_reading_the_command_survives_a_deploy_answering_500(monkeypatch):
-    answers = [httpx.Response(500), httpx.ConnectError("down"), httpx.Response(503),
-               httpx.Response(200, json={"taskId": TASK})]
+    answers = [
+        httpx.Response(500),
+        httpx.ConnectError("down"),
+        httpx.Response(503),
+        httpx.Response(200, json={"taskId": TASK}),
+    ]
 
     def handler(request):
         answer = answers.pop(0)
@@ -640,20 +671,24 @@ def test_the_log_file_survives_a_restart_and_rotates(tmp_path):
 
     log = tmp_path / "agent.log"
     config = AgentConfig(
-        waldur_api_url="http://w/", waldur_api_token="t", stores=[],
-        log_file=str(log), log_max_bytes=2048, log_backups=2,
+        waldur_api_url="http://w/",
+        waldur_api_token="t",
+        stores=[],
+        log_file=str(log),
+        log_max_bytes=2048,
+        log_backups=2,
     )
     root = logging.getLogger()
     before = list(root.handlers)
     try:
         agent_module.setup_logging(config)
-        logging.getLogger("waldur_site_agent_drim").info("before the restart")
+        logging.getLogger("waldur_drim_agent").info("before the restart")
         agent_module.setup_logging(config)  # a restart
-        logging.getLogger("waldur_site_agent_drim").info("after the restart")
+        logging.getLogger("waldur_drim_agent").info("after the restart")
         text = log.read_text()
         assert "before the restart" in text and "after the restart" in text
         for n in range(100):
-            logging.getLogger("waldur_site_agent_drim").info("line %d %s", n, "x" * 40)
+            logging.getLogger("waldur_drim_agent").info("line %d %s", n, "x" * 40)
         assert (tmp_path / "agent.log.1").exists()
         assert not (tmp_path / "agent.log.3").exists()
     finally:

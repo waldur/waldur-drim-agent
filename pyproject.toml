@@ -1,12 +1,10 @@
 [project]
-name = "waldur-site-agent-drim"
-version = "1.0.8rc16"
-description = "DRIM disaster-recovery service for Waldur infosystems, as a Waldur Site Agent plugin"
+name = "waldur-drim-agent"
+version = "0.1.0"
+description = "DRIM disaster-recovery service for Waldur infosystems: backs up, validates and recovers them on the DR site"
 readme = "README.md"
 authors = [{ name = "OpenNode Team", email = "info@opennodecloud.com" }]
 requires-python = ">=3.9.2, <4"
-# Standalone: it talks to Waldur's DR endpoints itself and imports nothing
-# from the core agent, so it installs where the core's Python floor does not.
 dependencies = [
     "httpx>=0.25.0",
     # The manifest-schema check of a validation.
@@ -20,18 +18,43 @@ dependencies = [
 ]
 
 [project.scripts]
-waldur_site_drim_agent = "waldur_site_agent_drim.agent:main"
+waldur-drim-agent = "waldur_drim_agent.agent:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-cov>=6.1",
+    "coverage>=7.5",
+    "ruff>=0.12.1,<0.13",
+]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.build.targets.sdist]
+include = ["waldur_drim_agent", "README.md", "docs"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["waldur_drim_agent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+# A baseline the code meets today. Site-agent's stricter "ALL" set is the
+# goal; the code came from a plugin whose own config overrode it.
+lint.select = ["E", "F", "W", "I", "B"]
+# Long strings and comments the formatter cannot break.
+lint.ignore = ["E501"]
+
+[tool.ruff.format]
+indent-style = "space"
+quote-style = "double"
+
 [tool.ruff.lint.extend-per-file-ignores]
-"tests/**/*.py" = [
-  "S101",
-  "ANN001",
-  "PLR2004",
-  "PT011",
-  "S106",
-  "ARG002",
-]
+# pytest fixtures imported from another test module are redefined as
+# parameters on purpose.
+"tests/**/*.py" = ["B017", "F811"]

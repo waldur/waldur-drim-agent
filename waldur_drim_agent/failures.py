@@ -130,7 +130,9 @@ class WaitTimeout(WaitFailed, TimeoutError):
 def resource_of(what: str) -> Optional[str]:
     """``server``, ``volume`` … at the start of a wait's description, as a resource kind."""
     word = (what or "").split(" ", 1)[0]
-    return {"server": "compute", "volume": "volume", "snapshot": "volume", "image": "image"}.get(word)
+    return {"server": "compute", "volume": "volume", "snapshot": "volume", "image": "image"}.get(
+        word
+    )
 
 
 # --- the incident ----------------------------------------------------------
@@ -174,7 +176,18 @@ def _service(url: str) -> Optional[str]:
         (("/servers", "/flavors", "/os-keypairs", "/os-quota", "/compute", ":8774"), "compute"),
         (("/volumes", "/snapshots", "/types", "/volume", ":8776"), "volume"),
         (("/images", "/image", ":9292"), "image"),
-        (("/ports", "/networks", "/subnets", "/security-group", "/routers", "/floatingips", ":9696"), "network"),
+        (
+            (
+                "/ports",
+                "/networks",
+                "/subnets",
+                "/security-group",
+                "/routers",
+                "/floatingips",
+                ":9696",
+            ),
+            "network",
+        ),
     ):
         if any(word in path for word in words):
             return kind
@@ -214,7 +227,13 @@ def _store(error: Exception, operation: str) -> Optional[tuple[str, str, dict[st
         return None
     if isinstance(error, ClientError):
         code = str(((error.response or {}).get("Error") or {}).get("Code") or "")
-        if code in ("AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "403", "Forbidden"):
+        if code in (
+            "AccessDenied",
+            "InvalidAccessKeyId",
+            "SignatureDoesNotMatch",
+            "403",
+            "Forbidden",
+        ):
             return "storage-error", "store-denied", {"resource": "store"}
         if code in ("NoSuchKey", "NoSuchBucket", "404", "NotFound"):
             return "storage-error", "object-missing", {"resource": "store"}
@@ -236,7 +255,9 @@ def classify(error: BaseException, operation: str = "") -> tuple[str, str, dict[
     return "internal-error", "unexpected", {}
 
 
-def safe_detail(cause: str, references: dict[str, Any], incident_id: Optional[str] = None) -> dict[str, Any]:
+def safe_detail(
+    cause: str, references: dict[str, Any], incident_id: Optional[str] = None
+) -> dict[str, Any]:
     """The event's ``detail``: only the allowed keys, only safe values."""
     detail: dict[str, Any] = {"cause": cause if cause in CAUSES else "unexpected"}
     for key in DETAIL_KEYS[1:-1]:
@@ -263,7 +284,7 @@ def report(
     event's reasonCode and detail."""
     reason, cause, references = classify(error, operation)
     incident_id = incident(task_id)
-    (log or logging.getLogger("waldur_site_agent_drim")).error(
+    (log or logging.getLogger("waldur_drim_agent")).error(
         "Operation %s failed (%s/%s), incident %s: %s",
         task_id,
         reason,

@@ -29,9 +29,9 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from waldur_site_agent_drim.api import Unavailable
-from waldur_site_agent_drim.backup import Aborted
-from waldur_site_agent_drim.failures import Failure, Precondition
+from waldur_drim_agent.api import Unavailable
+from waldur_drim_agent.backup import Aborted
+from waldur_drim_agent.failures import Failure, Precondition
 
 logger = logging.getLogger(__name__)
 
@@ -129,7 +129,12 @@ def operation_gates(manifest: Optional[dict[str, Any]], operation: str) -> list[
         if (gate.get("operation") or "recover") != operation:
             continue
         gate_id, position = gate.get("id"), gate.get("position")
-        if not gate_id or not isinstance(gate_id, str) or not position or not isinstance(position, str):
+        if (
+            not gate_id
+            or not isinstance(gate_id, str)
+            or not position
+            or not isinstance(position, str)
+        ):
             msg = f"the manifest's {operation} gates are malformed"
             raise Precondition(msg, "schema-invalid")
         if gate_id in seen:
@@ -210,7 +215,8 @@ def early_components(manifest: dict[str, Any], vms: list[dict[str, Any]]) -> Opt
     return {
         name
         for name in roles
-        if roles[name] not in APPLICATION_ROLES and not any(roles[d] in APPLICATION_ROLES for d in closure(name))
+        if roles[name] not in APPLICATION_ROLES
+        and not any(roles[d] in APPLICATION_ROLES for d in closure(name))
     }
 
 
@@ -245,7 +251,9 @@ class BootPlan:
         return [gate for i in sorted(self.stops) for gate in self.stops[i]]
 
 
-def plan_boot(manifest: dict[str, Any], vms: list[dict[str, Any]], gates: list[dict[str, Any]]) -> BootPlan:
+def plan_boot(
+    manifest: dict[str, Any], vms: list[dict[str, Any]], gates: list[dict[str, Any]]
+) -> BootPlan:
     """Order the boot so that each ``before-level`` gate and the
     ``before-applications`` gates fall where §9.6 puts them.
 
@@ -268,7 +276,12 @@ def plan_boot(manifest: dict[str, Any], vms: list[dict[str, Any]], gates: list[d
 
     components = {c["name"]: c for c in vms}
     key = {
-        name: (bisect.bisect_right(cuts, levels[name]), phase(name), levels[name], _boot_order(components[name]))
+        name: (
+            bisect.bisect_right(cuts, levels[name]),
+            phase(name),
+            levels[name],
+            _boot_order(components[name]),
+        )
         for name in components
     }
     batches = [sorted(n for n in key if key[n] == k) for k in sorted(set(key.values()))]
@@ -283,7 +296,9 @@ def plan_boot(manifest: dict[str, Any], vms: list[dict[str, Any]], gates: list[d
             plan.warnings.append(message)
             plan.after.append(gate)
             continue
-        first = next(i for i, batch in enumerate(batches) if any(levels[n] >= gate["level"] for n in batch))
+        first = next(
+            i for i, batch in enumerate(batches) if any(levels[n] >= gate["level"] for n in batch)
+        )
         plan.stops.setdefault(first, []).append(gate)
 
     if application_gates:
@@ -348,7 +363,9 @@ class GateWaiter:
         self.check_abort()
         noun = self.noun.capitalize()
         logger.info("%s %s waits at gate %s (%s)", noun, self.operation, gate["id"], label(gate))
-        self.emit("state-changed", state="WAITING_INPUT", instructionsRef=f"manifest:gates/{gate['id']}")
+        self.emit(
+            "state-changed", state="WAITING_INPUT", instructionsRef=f"manifest:gates/{gate['id']}"
+        )
         started = self.clock()
         limit = gate.get("timeoutSeconds")
         poll = getattr(self.settings, "gate_poll_interval", None) or DEFAULT_POLL_SECONDS
@@ -358,7 +375,10 @@ class GateWaiter:
 
         def timed_out() -> OperationFailed:
             return OperationFailed(
-                "input-timeout", "gate-timed-out", f"gate {gate['id']} was not cleared in time", gate=gate["id"]
+                "input-timeout",
+                "gate-timed-out",
+                f"gate {gate['id']} was not cleared in time",
+                gate=gate["id"],
             )
 
         while True:
@@ -366,14 +386,21 @@ class GateWaiter:
                 command = self.read_command()
             except Unavailable:
                 # Waldur briefly down: keep waiting at the gate.
-                logger.warning("%s %s: cannot read the command at gate %s; waiting", noun, self.operation, gate["id"])
+                logger.warning(
+                    "%s %s: cannot read the command at gate %s; waiting",
+                    noun,
+                    self.operation,
+                    gate["id"],
+                )
                 if overdue():
                     raise timed_out() from None
                 self.sleep(poll)
                 continue
             if (command.get("parameters") or {}).get("abortRequested"):
                 raise Aborted
-            entry: dict[str, Any] = next((g for g in command.get("gates") or [] if g.get("id") == gate["id"]), {})
+            entry: dict[str, Any] = next(
+                (g for g in command.get("gates") or [] if g.get("id") == gate["id"]), {}
+            )
             state = entry.get("state") or "pending"
             if state == "cleared":
                 break

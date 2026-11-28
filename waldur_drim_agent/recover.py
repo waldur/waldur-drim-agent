@@ -54,10 +54,10 @@ from typing import Any, Callable, Optional
 
 import yaml
 
-from waldur_site_agent_drim import package, sandbox
-from waldur_site_agent_drim.api import Unavailable
-from waldur_site_agent_drim.backup import Precondition
-from waldur_site_agent_drim.gates import (
+from waldur_drim_agent import package, sandbox
+from waldur_drim_agent.api import Unavailable
+from waldur_drim_agent.backup import Precondition
+from waldur_drim_agent.gates import (
     APPLICATION_ROLES,
     GATE_GRACE_SECONDS,
     BootPlan,
@@ -70,7 +70,7 @@ from waldur_site_agent_drim.gates import (
     operation_gates,
     plan_boot,
 )
-from waldur_site_agent_drim.validate import (
+from waldur_drim_agent.validate import (
     FAILED,
     POLL_SECONDS,
     SAFE_PATH,
@@ -309,7 +309,9 @@ class Recovery(Restore, GateWaiter):
 
     def _profile(self) -> dict[str, Any]:
         wanted = (self.command.get("parameters") or {}).get("profile")
-        for profile in ((self.command.get("manifest") or {}).get("spec") or {}).get("profiles") or []:
+        for profile in ((self.command.get("manifest") or {}).get("spec") or {}).get(
+            "profiles"
+        ) or []:
             if isinstance(profile, dict) and profile.get("name") == wanted:
                 return profile
         return {}
@@ -324,7 +326,9 @@ class Recovery(Restore, GateWaiter):
         requirements = component.get("requirements") or {}
         cpu = int(requirements.get("cpu") or 1)
         memory = float(requirements.get("memoryGiB") or 0.5)
-        zone = ((self._profile().get("platform") or {}).get(component.get("targetRef") or "vm")) or {}
+        zone = (
+            (self._profile().get("platform") or {}).get(component.get("targetRef") or "vm")
+        ) or {}
         for row in zone.get("flavorMapping") or []:
             match = row.get("match") if isinstance(row, dict) else None
             if (
@@ -363,7 +367,9 @@ class Recovery(Restore, GateWaiter):
         for row in gates:
             if level[row["target"]] >= level[row["dependent"]]:
                 msg = f"the startup gate {row['edge']} waits for {row['target']}, which does not boot first"
-                raise Precondition(msg, "startup-gate-refused", component=row["dependent"], gate=row["target"])
+                raise Precondition(
+                    msg, "startup-gate-refused", component=row["dependent"], gate=row["target"]
+                )
         if gates and not (self.settings.probe_image and self.settings.probe_flavor):
             msg = "the manifest has startup gates and no recovery probe_image/probe_flavor is configured"
             raise Precondition(msg, "probe-image-unusable")
@@ -381,7 +387,10 @@ class Recovery(Restore, GateWaiter):
                 self._restore_disks(reader, revision, index, jobs, volumes)
             except ChecksumMismatch as e:
                 raise RecoveryFailed(
-                    "validation-failed", "artifact-mismatch", f"{e.path} does not match the index", artifact=e.path
+                    "validation-failed",
+                    "artifact-mismatch",
+                    f"{e.path} does not match the index",
+                    artifact=e.path,
                 ) from e
             self._wait_at("after-restore")
             network = self._network(manifest, vms, bool(gates))
@@ -403,7 +412,9 @@ class Recovery(Restore, GateWaiter):
             "baseImages": self.bases,
             "warnings": self.warnings,
         }
-        self._progress("restore", 99, step="finalizing", itemsDone=len(servers), itemsTotal=len(vms))
+        self._progress(
+            "restore", 99, step="finalizing", itemsDone=len(servers), itemsTotal=len(vms)
+        )
         return summary
 
     def _failed(self, error: BaseException) -> None:
@@ -446,22 +457,39 @@ class Recovery(Restore, GateWaiter):
         expected = (self.command.get("parameters") or {}).get("indexChecksum")
         if expected and expected.lower() != hashlib.sha256(index_bytes).hexdigest():
             raise RecoveryFailed(
-                "validation-failed", "index-mismatch", "index.json does not match its checksum", artifact="index.json"
+                "validation-failed",
+                "index-mismatch",
+                "index.json does not match its checksum",
+                artifact="index.json",
             )
         index = json.loads(index_bytes)
         problem = package.identity_problem(index, self.command["infosystemId"], revision)
         if problem:
-            raise RecoveryFailed("validation-failed", "index-identity-mismatch", problem, artifact="index.json")
+            raise RecoveryFailed(
+                "validation-failed", "index-identity-mismatch", problem, artifact="index.json"
+            )
         artifacts = index.get("artifacts") or {}
         if not all(package.is_artifact_path(p) for p in artifacts):
             raise RecoveryFailed(
-                "validation-failed", "index-mismatch", "the index names a path outside the package", artifact="index.json"
+                "validation-failed",
+                "index-mismatch",
+                "the index names a path outside the package",
+                artifact="index.json",
             )
-        small = sorted((p, e) for p, e in artifacts.items() if e.get("compression", "none") == "none")
+        small = sorted(
+            (p, e) for p, e in artifacts.items() if e.get("compression", "none") == "none"
+        )
         manifest: Optional[dict[str, Any]] = None
         for number, (path, entry) in enumerate(small):
             self.check_abort()
-            self._progress("verify", 2, artifact=path, step="reading", itemsDone=number, itemsTotal=len(artifacts))
+            self._progress(
+                "verify",
+                2,
+                artifact=path,
+                step="reading",
+                itemsDone=number,
+                itemsTotal=len(artifacts),
+            )
             try:
                 data = reader.read(revision, path)
             except Exception as e:
@@ -474,12 +502,17 @@ class Recovery(Restore, GateWaiter):
                 or hashlib.sha256(data).hexdigest() != entry.get("sha256")
             ):
                 cause = "artifact-missing" if data is None else "artifact-mismatch"
-                raise RecoveryFailed("validation-failed", cause, f"{path} does not match the index", artifact=path)
+                raise RecoveryFailed(
+                    "validation-failed", cause, f"{path} does not match the index", artifact=path
+                )
             if path == "manifest.yaml":
                 manifest = yaml.safe_load(data)
         if not isinstance(manifest, dict):
             raise RecoveryFailed(
-                "validation-failed", "manifest-invalid", "the package has no manifest", artifact="manifest.yaml"
+                "validation-failed",
+                "manifest-invalid",
+                "the package has no manifest",
+                artifact="manifest.yaml",
             )
         for component in self._vms(manifest):
             for number in range(len(component.get("disks") or [])):
@@ -492,34 +525,65 @@ class Recovery(Restore, GateWaiter):
                         artifact="manifest.yaml",
                     )
                 if path not in artifacts:
-                    raise RecoveryFailed("validation-failed", "artifact-missing", f"{path} is missing", artifact=path)
+                    raise RecoveryFailed(
+                        "validation-failed", "artifact-missing", f"{path} is missing", artifact=path
+                    )
         return index, manifest
 
-    def _verify_disks(self, reader: package.PackageReader, revision: str, index: dict[str, Any]) -> None:
+    def _verify_disks(
+        self, reader: package.PackageReader, revision: str, index: dict[str, Any]
+    ) -> None:
         """Stream every disk artifact through its compressed and raw SHA-256."""
         disks = sorted(
-            (p, e) for p, e in (index.get("artifacts") or {}).items() if e.get("compression", "none") != "none"
+            (p, e)
+            for p, e in (index.get("artifacts") or {}).items()
+            if e.get("compression", "none") != "none"
         )
         for number, (path, entry) in enumerate(disks):
             self.check_abort()
             total = int(entry.get("uncompressedSizeBytes") or entry.get("sizeBytes") or 0)
             state = {"at": time.monotonic()}
 
-            def on_chunk(done: int, path: str = path, total: int = total, state: dict = state) -> None:
+            def on_chunk(
+                done: int,
+                path: str = path,
+                total: int = total,
+                state: dict = state,
+                number: int = number,
+            ) -> None:
                 if time.monotonic() - state["at"] >= 10:  # noqa: PLR2004
                     state["at"] = time.monotonic()
                     self.check_abort()
-                    self._progress("verify", 3, artifact=path, step="reading", bytesDone=done,
-                                   bytesTotal=total, itemsDone=number, itemsTotal=len(disks))
+                    self._progress(
+                        "verify",
+                        3,
+                        artifact=path,
+                        step="reading",
+                        bytesDone=done,
+                        bytesTotal=total,
+                        itemsDone=number,
+                        itemsTotal=len(disks),
+                    )
 
-            self._progress("verify", 3, artifact=path, step="reading", bytesDone=0, bytesTotal=total,
-                           itemsDone=number, itemsTotal=len(disks))
+            self._progress(
+                "verify",
+                3,
+                artifact=path,
+                step="reading",
+                bytesDone=0,
+                bytesTotal=total,
+                itemsDone=number,
+                itemsTotal=len(disks),
+            )
             try:
                 for _ in verified(reader.chunks(revision, path), path, entry, on_chunk):
                     pass
             except ChecksumMismatch as e:
                 raise RecoveryFailed(
-                    "validation-failed", "artifact-mismatch", f"{path} does not match the index", artifact=path
+                    "validation-failed",
+                    "artifact-mismatch",
+                    f"{path} does not match the index",
+                    artifact=path,
                 ) from e
 
     # --- networks and security groups ----------------------------------
@@ -589,22 +653,32 @@ class Recovery(Restore, GateWaiter):
         router = ""
         if self.target.external_network and made_subnets:
             router = self._made(
-                "routers", self.box.create_router(self._name("router"), self.target.external_network)
+                "routers",
+                self.box.create_router(self._name("router"), self.target.external_network),
             )
             for subnet_id in made_subnets:
                 self.box.add_router_interface(router, subnet_id)
 
-        group_ids = {name: self._made("groups", self.box.create_security_group(name)) for name in sorted(groups)}
+        group_ids = {
+            name: self._made("groups", self.box.create_security_group(name))
+            for name in sorted(groups)
+        }
         for name in sorted(groups):
-            self.group_fidelity.append(self._rules(group_ids[name], name, groups[name], group_ids, cidr_map))
+            self.group_fidelity.append(
+                self._rules(group_ids[name], name, groups[name], group_ids, cidr_map)
+            )
         control = admit = ""
         if probe:
             # The probe may reach every recovered port while the run lasts;
             # hand-over takes that away again.
-            control = self._temp("groups", self.box.create_security_group(self._name("sg", "control")))
+            control = self._temp(
+                "groups", self.box.create_security_group(self._name("sg", "control"))
+            )
             for ethertype in ("IPv4", "IPv6"):
                 self.box.add_rule(control, direction="egress", ethertype=ethertype)
-            admit = self._temp("groups", self.box.create_security_group(self._name("sg", "admit-control")))
+            admit = self._temp(
+                "groups", self.box.create_security_group(self._name("sg", "admit-control"))
+            )
             self.box.add_rule(admit, direction="ingress", ethertype="IPv4", remote_group_id=control)
 
         ports: dict[str, list[str]] = {}
@@ -678,7 +752,9 @@ class Recovery(Restore, GateWaiter):
                     target_ip = target[shared[0]]
                     key_holders.add(source)
             if host is None and source != CONTROL:
-                logger.info("Startup gate %s is checked from the probe, not %s", gate["edge"], source)
+                logger.info(
+                    "Startup gate %s is checked from the probe, not %s", gate["edge"], source
+                )
             rows.append(
                 {
                     **gate,
@@ -688,24 +764,34 @@ class Recovery(Restore, GateWaiter):
                 }
             )
         unfiltered = any(
-            not row.get("portSecurity", True) for rows_ in network["interfaces"].values() for row in rows_
+            not row.get("portSecurity", True)
+            for rows_ in network["interfaces"].values()
+            for row in rows_
         )
         if key_holders and unfiltered:
             # A port without port security could take the probe's address and
             # read its user-data, which would hold the run's key: check
             # every gate from the probe instead.
-            logger.info("A recovered port has port security off; startup gates are checked from the probe")
+            logger.info(
+                "A recovered port has port security off; startup gates are checked from the probe"
+            )
             key_holders.clear()
             for row in rows:
                 if row["host"]:
                     gate = next(g for g in gates if g["edge"] == row["edge"])
                     target_ip = next(iter(addresses[gate["target"]].values()))
                     row["host"] = None
-                    row["script"] = gate_script(gate["check"], target_ip, gate["port"], gate["path"])
+                    row["script"] = gate_script(
+                        gate["check"], target_ip, gate["port"], gate["path"]
+                    )
         keypair = None
         if rows:
             keypair = self._start_probe(
-                rows, network, len(batches), bool(key_holders), sum(gate_budget(g) for g in plan.gates_within())
+                rows,
+                network,
+                len(batches),
+                bool(key_holders),
+                sum(gate_budget(g) for g in plan.gates_within()),
             )
 
         servers: dict[str, str] = {}
@@ -740,15 +826,24 @@ class Recovery(Restore, GateWaiter):
                 )
             for name, (verdict, why) in self._wait_booted(made).items():
                 if verdict == FAILED:
-                    cause = {"not-active": "boot-timeout", "boot-failed": "boot-failed"}.get(str(why), "cloud-api-error")
+                    cause = {"not-active": "boot-timeout", "boot-failed": "boot-failed"}.get(
+                        str(why), "cloud-api-error"
+                    )
                     raise RecoveryFailed(
-                        "internal-error", cause, f"{name} did not boot ({why})", component=name, resource="compute"
+                        "internal-error",
+                        cause,
+                        f"{name} did not boot ({why})",
+                        component=name,
+                        resource="compute",
                     )
                 if verdict is None:
                     logger.info("%s gave no boot marker (%s); its startup gates decide", name, why)
             servers.update(made)
             self._progress(
-                "restore", 60 + int(25 * len(servers) / total), itemsDone=len(servers), itemsTotal=total
+                "restore",
+                60 + int(25 * len(servers) / total),
+                itemsDone=len(servers),
+                itemsTotal=total,
             )
             logger.info("Recovery %s: level %d of %d up", self.operation, number + 1, len(batches))
         self._wait_gates(plan.after)
@@ -781,11 +876,11 @@ class Recovery(Restore, GateWaiter):
             "users": list(settings.ssh_users),
             # Every gate may wait for every level to boot, and for people at
             # the operation gates between the levels.
-            "seconds": levels * settings.boot_timeout + sum(r["timeout"] for r in rows) + waiting + 600,
-            "rows": [
-                {k: r[k] for k in ("i", "host", "script", "target", "port")}
-                for r in rows
-            ],
+            "seconds": levels * settings.boot_timeout
+            + sum(r["timeout"] for r in rows)
+            + waiting
+            + 600,
+            "rows": [{k: r[k] for k in ("i", "host", "script", "target", "port")} for r in rows],
         }
         flavor = self.box.flavor(settings.probe_flavor)[0]
         self.probe = self._temp(
@@ -877,7 +972,9 @@ class Recovery(Restore, GateWaiter):
             try:
                 self.box.keep_image(image_id, name)
             except Exception:
-                logger.exception("Recovery %s: could not rename the base image %s", self.operation, name)
+                logger.exception(
+                    "Recovery %s: could not rename the base image %s", self.operation, name
+                )
             logger.info(
                 "Recovery %s: %s is a copy-on-write clone; its base image is kept as %s",
                 self.operation,

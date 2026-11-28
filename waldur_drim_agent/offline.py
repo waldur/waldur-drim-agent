@@ -1,6 +1,6 @@
 """Break-glass recovery without Waldur: from the package store alone.
 
-``waldur_site_drim_agent offline …`` lists, verifies and recovers packages
+``waldur-drim-agent offline …`` lists, verifies and recovers packages
 when Waldur is unreachable. It never builds a Waldur client. What Waldur
 supplies online comes from elsewhere:
 
@@ -40,11 +40,11 @@ from typing import Any, Callable, Iterator, Optional
 
 import yaml
 
-from waldur_site_agent_drim import config as config_module
-from waldur_site_agent_drim import failures, package, recover, sandbox, signing, validate
-from waldur_site_agent_drim import gates as gates_module
-from waldur_site_agent_drim.api import PROTOCOL_VERSION
-from waldur_site_agent_drim.backup import Aborted, Precondition
+from waldur_drim_agent import config as config_module
+from waldur_drim_agent import failures, package, recover, sandbox, signing, validate
+from waldur_drim_agent import gates as gates_module
+from waldur_drim_agent.api import PROTOCOL_VERSION
+from waldur_drim_agent.backup import Aborted, Precondition
 
 logger = logging.getLogger(__name__)
 
@@ -103,7 +103,9 @@ class Store:
         return found
 
 
-def pick_store(config: config_module.AgentConfig, wanted: Optional[str]) -> config_module.StoreConfig:
+def pick_store(
+    config: config_module.AgentConfig, wanted: Optional[str]
+) -> config_module.StoreConfig:
     """The configured store named by uuid or bucket (the only one, when unnamed)."""
     if wanted:
         for store in config.stores:
@@ -135,7 +137,9 @@ def pick_revision(store: Store, reader: package.PackageReader, wanted: str) -> t
     raise Refused(msg)
 
 
-def reports(reader: package.PackageReader, revision: str, kind: str = "validations") -> list[dict[str, Any]]:
+def reports(
+    reader: package.PackageReader, revision: str, kind: str = "validations"
+) -> list[dict[str, Any]]:
     """The signed reports under ``<revision>/<kind>/<run>/``, each with its
     bytes, signature, public key and the key's fingerprint."""
     found = []
@@ -243,13 +247,17 @@ def verify_package(
         try:
             if entry.get("compression", "none") == "none":
                 data = reader.read(revision, path)
-                if len(data) != entry.get("sizeBytes") or hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+                if len(data) != entry.get("sizeBytes") or hashlib.sha256(
+                    data
+                ).hexdigest() != entry.get("sha256"):
                     problems.append(f"{path}: does not match the index")
                 continue
             total = int(entry.get("uncompressedSizeBytes") or 0)
             last = [time.monotonic()]
 
-            def progress(done: int, path: str = path, total: int = total, last: list = last) -> None:
+            def progress(
+                done: int, path: str = path, total: int = total, last: list = last
+            ) -> None:
                 if time.monotonic() - last[0] >= 10:  # noqa: PLR2004
                     last[0] = time.monotonic()
                     say(f"  {path}: {human(done)} of {human(total)}")
@@ -366,7 +374,9 @@ def runbook_section(manifest: dict[str, Any], title: str) -> str:
     return ""
 
 
-def load_decisions(path: str, gates: list[dict[str, Any]], operator: str) -> dict[str, list[dict[str, Any]]]:
+def load_decisions(
+    path: str, gates: list[dict[str, Any]], operator: str
+) -> dict[str, list[dict[str, Any]]]:
     """A gates file, checked against every gate before anything is made."""
     data = yaml.safe_load(Path(path).read_text()) or {}
     rows = data.get("decisions") if isinstance(data, dict) else None
@@ -400,7 +410,9 @@ def load_decisions(path: str, gates: list[dict[str, Any]], operator: str) -> dic
     for gate in gates:
         problem = unmet(gate, by_gate[gate["id"]], operator)
         if problem:
-            msg = f"the gates file does not clear gate {gate['id']} ({gate.get('title')}): {problem}"
+            msg = (
+                f"the gates file does not clear gate {gate['id']} ({gate.get('title')}): {problem}"
+            )
             raise Refused(msg)
     return by_gate
 
@@ -425,7 +437,9 @@ def unmet(gate: dict[str, Any], actions: list[dict[str, Any]], operator: str) ->
                 return f"{need} custodians confirming {name}, {len(people)} given"
         unknown = {a.get("secret") for a in actions} - set(gate.get("secrets") or [])
         if unknown:
-            return f"confirmations of secrets the gate does not wait for: {sorted(map(str, unknown))}"
+            return (
+                f"confirmations of secrets the gate does not wait for: {sorted(map(str, unknown))}"
+            )
         return None
     if not actions:
         return "nobody completed the step"
@@ -503,7 +517,9 @@ class Gates:
         }
         if self.mode == "skip":
             entry.update(decision="skipped", actions=[])
-            self.say(f"Gate {gate.get('title')!r} ({gate.get('kind')}, {gates_module.label(gate)}) SKIPPED")
+            self.say(
+                f"Gate {gate.get('title')!r} ({gate.get('kind')}, {gates_module.label(gate)}) SKIPPED"
+            )
         elif self.mode == "file":
             entry.update(decision="cleared", actions=self.decisions.get(gate["id"], []))
             self.say(f"Gate {gate.get('title')!r} cleared from the gates file")
@@ -550,11 +566,15 @@ class Gates:
                 actions.append({"action": "approve", "by": name, "at": now()})
         elif kind == "secret":
             need = int(gate.get("confirmationsRequired") or 1)
-            self.say("Custodians supply each secret on the target themselves; type only their names.")
+            self.say(
+                "Custodians supply each secret on the target themselves; type only their names."
+            )
             for secret in gate.get("secrets") or []:
                 taken = set()
                 for number in range(1, need + 1):
-                    name = self._name(f"Custodian {number} of {need} who supplied {secret}: ", taken)
+                    name = self._name(
+                        f"Custodian {number} of {need} who supplied {secret}: ", taken
+                    )
                     taken.add(name)
                     actions.append({"action": "confirm", "secret": secret, "by": name, "at": now()})
         else:
@@ -593,18 +613,27 @@ class Offline:
 
     def _target_box(self, operation: str, target: config_module.RecoveryTargetConfig) -> Any:
         return sandbox.RecoveryTarget(
-            operation, self.config.openstack.cloud, project_id=target.project_id, scoped_cloud=target.cloud
+            operation,
+            self.config.openstack.cloud,
+            project_id=target.project_id,
+            scoped_cloud=target.cloud,
         )
 
     # --- list ---
 
-    def packages(self, store_name: Optional[str] = None, infosystem: Optional[str] = None) -> list[dict[str, Any]]:
+    def packages(
+        self, store_name: Optional[str] = None, infosystem: Optional[str] = None
+    ) -> list[dict[str, Any]]:
         """Every complete revision in the store(s), with its validation."""
         stores = [pick_store(self.config, store_name)] if store_name else list(self.config.stores)
         rows = []
         for config_store in stores:
             store = Store(config_store, self.s3_factory)
-            systems = [infosystem] if infosystem else package.infosystems(store.client, config_store.bucket)
+            systems = (
+                [infosystem]
+                if infosystem
+                else package.infosystems(store.client, config_store.bucket)
+            )
             for system in systems:
                 reader = store.reader(system)
                 for revision, index_bytes in store.complete(reader):
@@ -623,7 +652,9 @@ class Offline:
                             "revision": revision,
                             "created": revision,
                             "indexSha256": hashlib.sha256(index_bytes).hexdigest(),
-                            "sizeBytes": sum(int(a.get("sizeBytes") or 0) for a in artifacts.values())
+                            "sizeBytes": sum(
+                                int(a.get("sizeBytes") or 0) for a in artifacts.values()
+                            )
                             + len(index_bytes),
                             "disks": len([p for p in artifacts if DISK.match(p)]),
                             "validation": {
@@ -631,7 +662,8 @@ class Offline:
                                 "verdict": newest["body"].get("verdict"),
                                 "signed": newest["signed"],
                                 "publicKeyFingerprint": newest["fingerprint"],
-                                "trusted": newest["fingerprint"] in self.config.offline.trusted_report_keys,
+                                "trusted": newest["fingerprint"]
+                                in self.config.offline.trusted_report_keys,
                             }
                             if newest
                             else None,
@@ -673,8 +705,13 @@ class Offline:
         self.say(f"{infosystem} {revision}: index.json sha256 {index_sha}")
         try:
             trust: Optional[dict[str, Any]] = anchor(
-                reader, infosystem, revision, index_sha, index_sha256,
-                self.config.offline.trusted_report_keys, trust_store,
+                reader,
+                infosystem,
+                revision,
+                index_sha,
+                index_sha256,
+                self.config.offline.trusted_report_keys,
+                trust_store,
             )
         except Refused as e:
             if index_sha256:
@@ -682,7 +719,9 @@ class Offline:
                 return EXIT_FAILED
             trust = None
             self.say(f"Not anchored: {e}")
-        problems = verify_package(reader, revision, json.loads(index_bytes), self.config.schema_path, self.say)
+        problems = verify_package(
+            reader, revision, json.loads(index_bytes), self.config.schema_path, self.say
+        )
         if not self.config.schema_path:
             self.say("No schema_path is configured: the manifest's schema is not checked")
         for problem in problems:
@@ -744,8 +783,13 @@ class Offline:
         if problem:
             raise Refused(problem)
         trust = anchor(
-            reader, infosystem, revision, index_sha, index_sha256,
-            self.config.offline.trusted_report_keys, trust_store,
+            reader,
+            infosystem,
+            revision,
+            index_sha,
+            index_sha256,
+            self.config.offline.trusted_report_keys,
+            trust_store,
         )
         # The manifest, checked against the anchored index before it is used.
         index = json.loads(index_bytes)
@@ -762,7 +806,11 @@ class Offline:
         if gate_list and gates_mode == "interactive" and not operator:
             operator = self._ask_name("Your name (the operator running this recovery): ")
         operator = operator or "unknown operator"
-        decisions = load_decisions(gates_file, gate_list, operator) if gates_mode == "file" and gates_file else None
+        decisions = (
+            load_decisions(gates_file, gate_list, operator)
+            if gates_mode == "file" and gates_file
+            else None
+        )
         if gates_mode == "file" and not gates_file:
             msg = "--gates file needs --gates-file"
             raise Refused(msg)
@@ -783,7 +831,11 @@ class Offline:
             "taskId": run,
             "infosystemId": infosystem,
             "operation": "recover",
-            "parameters": {"revision": revision, "indexChecksum": index_sha, "profile": target_name},
+            "parameters": {
+                "revision": revision,
+                "indexChecksum": index_sha,
+                "profile": target_name,
+            },
             "requestedBy": f"offline:{operator}",
             "state": "RUNNING",
             "store": {"bucket": config_store.bucket, "endpoint": config_store.endpoint},
@@ -842,8 +894,13 @@ class Offline:
             emitter("aborted", detail=detail)
         except Exception as e:
             reason, detail = failures.report(e, run, "recover", logger)
-            outcome = {"status": "failed", "reasonCode": reason, "cause": detail["cause"],
-                       "incident": detail["incident"], "detail": detail}
+            outcome = {
+                "status": "failed",
+                "reasonCode": reason,
+                "cause": detail["cause"],
+                "incident": detail["incident"],
+                "detail": detail,
+            }
             emitter("failed", reasonCode=reason, detail=detail)
         finally:
             if previous is not None:
@@ -855,12 +912,23 @@ class Offline:
             "run": run,
             "infosystemId": infosystem,
             "revision": revision,
-            "package": {"indexSha256": index_sha, "store": config_store.uuid or config_store.bucket},
-            "target": {"profile": target_name, "projectId": target.project_id, "cloud": target.cloud},
+            "package": {
+                "indexSha256": index_sha,
+                "store": config_store.uuid or config_store.bucket,
+            },
+            "target": {
+                "profile": target_name,
+                "projectId": target.project_id,
+                "cloud": target.cloud,
+            },
             "trust": {k: v for k, v in trust.items() if k != "warnings"},
             "operator": operator,
-            "gates": [gates.record.get(g["id"], {"gate": g["id"], "title": g.get("title"), "decision": "not-reached"})
-                      for g in gate_list],
+            "gates": [
+                gates.record.get(
+                    g["id"], {"gate": g["id"], "title": g.get("title"), "decision": "not-reached"}
+                )
+                for g in gate_list
+            ],
             "gatesMode": gates_mode,
             "outcome": outcome,
             "recovered": recovered,
@@ -868,13 +936,20 @@ class Offline:
             "finishedAt": now(),
             "durationSeconds": round(time.monotonic() - t0, 1),
             "warnings": warnings,
-            "producer": {"name": "waldur-site-agent DRIM service (offline)", "version": _version()},
-            "signature": {"algorithm": signing.ALGORITHM, "publicKeyFingerprint": signer.fingerprint()},
+            "producer": {"name": "waldur-drim-agent (offline)", "version": _version()},
+            "signature": {
+                "algorithm": signing.ALGORITHM,
+                "publicKeyFingerprint": signer.fingerprint(),
+            },
         }
         self._write_report(reader, revision, run, report, emitter, signer, log_dir)
         self.say(
             f"Recovery {run}: {outcome['status']}"
-            + (f" ({outcome['cause']}, incident {outcome['incident']})" if outcome.get("cause") else "")
+            + (
+                f" ({outcome['cause']}, incident {outcome['incident']})"
+                if outcome.get("cause")
+                else ""
+            )
         )
         for warning in warnings:
             self.say(f"WARNING: {warning}")
@@ -915,7 +990,9 @@ class Offline:
         try:
             for name, (content, content_type) in files.items():
                 reader.put(revision, f"recoveries/{run}/{name}", content, content_type)
-            self.say(f"Report: {reader.key(revision, f'recoveries/{run}/report.json')} (and {local})")
+            self.say(
+                f"Report: {reader.key(revision, f'recoveries/{run}/report.json')} (and {local})"
+            )
         except Exception:
             logger.exception("Could not write the report into the store; it is in %s", local)
 
@@ -973,7 +1050,8 @@ class Offline:
                     "startedAt": body.get("startedAt"),
                     "finishedAt": body.get("finishedAt"),
                     "gates": [
-                        {"gate": g.get("gate"), "decision": g.get("decision")} for g in body.get("gates") or []
+                        {"gate": g.get("gate"), "decision": g.get("decision")}
+                        for g in body.get("gates") or []
                     ],
                     "report": f"recoveries/{report['run']}/report.json",
                     "reportSha256": hashlib.sha256(report["data"]).hexdigest(),
@@ -989,7 +1067,7 @@ class Offline:
 
 
 def _version() -> str:
-    from waldur_site_agent_drim.agent import producer_version  # noqa: PLC0415
+    from waldur_drim_agent.agent import producer_version  # noqa: PLC0415
 
     return producer_version()
 
@@ -1002,7 +1080,9 @@ def main(args: Any, config: config_module.AgentConfig) -> int:
             tool.packages(args.store, args.infosystem)
             return EXIT_OK
         if args.offline == "verify":
-            return tool.verify(args.store, args.infosystem, args.revision, args.index_sha256, args.trust_store)
+            return tool.verify(
+                args.store, args.infosystem, args.revision, args.index_sha256, args.trust_store
+            )
         if args.offline == "recover":
             return tool.recover(
                 args.store,
@@ -1032,13 +1112,21 @@ def add_parser(commands: Any) -> None:
     """The ``offline`` subcommands."""
     import argparse  # noqa: PLC0415
 
-    offline = commands.add_parser("offline", help="break-glass: list, verify and recover packages without Waldur")
+    offline = commands.add_parser(
+        "offline", help="break-glass: list, verify and recover packages without Waldur"
+    )
     sub = offline.add_subparsers(dest="offline", required=True)
 
     def common(parser: Any, infosystem_required: bool = True) -> None:
-        parser.add_argument("-c", "--config", default=argparse.SUPPRESS, help="the agent's YAML configuration")
-        parser.add_argument("--store", help="the store, by uuid or bucket (the only one when omitted)")
-        parser.add_argument("--infosystem", required=infosystem_required, help="the infosystem's id in the store")
+        parser.add_argument(
+            "-c", "--config", default=argparse.SUPPRESS, help="the agent's YAML configuration"
+        )
+        parser.add_argument(
+            "--store", help="the store, by uuid or bucket (the only one when omitted)"
+        )
+        parser.add_argument(
+            "--infosystem", required=infosystem_required, help="the infosystem's id in the store"
+        )
 
     listing = sub.add_parser("list", help="infosystems and complete revisions in the store(s)")
     common(listing, infosystem_required=False)
@@ -1047,25 +1135,44 @@ def add_parser(commands: Any) -> None:
     recovering = sub.add_parser("recover", help="recover a revision into a configured target")
     common(recovering)
     for parser in (verify, recovering):
-        parser.add_argument("--revision", default="latest", help="a revision, or latest (the newest complete one)")
-        parser.add_argument("--index-sha256", help="the SHA-256 of index.json you expect (the trust anchor)")
         parser.add_argument(
-            "--trust-store", action="store_true", help="trust the store when nothing else vouches (recorded)"
+            "--revision", default="latest", help="a revision, or latest (the newest complete one)"
         )
-    recovering.add_argument("--target", required=True, help="the recovery target (DR profile slug) in the config")
-    recovering.add_argument("--gates", default="interactive", choices=("interactive", "file", "skip"))
+        parser.add_argument(
+            "--index-sha256", help="the SHA-256 of index.json you expect (the trust anchor)"
+        )
+        parser.add_argument(
+            "--trust-store",
+            action="store_true",
+            help="trust the store when nothing else vouches (recorded)",
+        )
+    recovering.add_argument(
+        "--target", required=True, help="the recovery target (DR profile slug) in the config"
+    )
+    recovering.add_argument(
+        "--gates", default="interactive", choices=("interactive", "file", "skip")
+    )
     recovering.add_argument("--gates-file", help="the YAML of gate decisions, for --gates file")
     recovering.add_argument("--operator", help="who runs the recovery (asked when omitted)")
-    recovering.add_argument("--yes-waldur-is-unavailable", action="store_true", help="confirm Waldur is down")
+    recovering.add_argument(
+        "--yes-waldur-is-unavailable", action="store_true", help="confirm Waldur is down"
+    )
     recovering.add_argument(
         "--no-verify-first",
         action="store_true",
         help="check disks while they restore instead of in full beforehand (recorded as a warning)",
     )
-    reconcile = sub.add_parser("reconcile", help="the offline recoveries in the store, for Waldur to import")
+    reconcile = sub.add_parser(
+        "reconcile", help="the offline recoveries in the store, for Waldur to import"
+    )
     common(reconcile)
     bases = sub.add_parser(
-        "cleanup-bases", help="delete the base images recoveries kept, once no volume clones from them"
+        "cleanup-bases",
+        help="delete the base images recoveries kept, once no volume clones from them",
     )
-    bases.add_argument("-c", "--config", default=argparse.SUPPRESS, help="the agent's YAML configuration")
-    bases.add_argument("--target", required=True, help="the recovery target (DR profile slug) in the config")
+    bases.add_argument(
+        "-c", "--config", default=argparse.SUPPRESS, help="the agent's YAML configuration"
+    )
+    bases.add_argument(
+        "--target", required=True, help="the recovery target (DR profile slug) in the config"
+    )

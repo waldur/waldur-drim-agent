@@ -39,6 +39,28 @@ abort requested in Waldur stops the run before the next disk. An operation
 found still running (or waiting at a gate) when the agent starts was
 interrupted, and is reported failed.
 
+## Installing
+
+On the host that reaches the cloud's APIs (and, for `rbd`, the Ceph
+cluster), with Python 3.9 or newer:
+
+```bash
+pip install waldur-drim-agent
+waldur-drim-agent -c drim-agent.yaml --once
+```
+
+The agent needs a Waldur account that is a DR service in the team of each
+infosystem it serves, and a token for it (a personal access token bound to
+those infosystems works). See [Running](#running).
+
+## Development
+
+```bash
+uv sync
+uv run pytest
+uv run ruff check . && uv run ruff format --check .
+```
+
 ## Configuration
 
 ```yaml
@@ -256,7 +278,7 @@ Teardown runs on every exit path, including a failed check and an abort
 project its name and description, so what a dead run left can be removed:
 
 ```bash
-waldur_site_drim_agent -c drim-agent.yaml cleanup --operation <operation uuid>
+waldur-drim-agent -c drim-agent.yaml cleanup --operation <operation uuid>
 ```
 
 The agent also does this itself for a validation it finds interrupted when
@@ -387,7 +409,7 @@ or let the agent print the fingerprint and public key of its configured
 `signing_key_path`, as Waldur pins them, without contacting Waldur:
 
 ```bash
-waldur_site_drim_agent -c drim-agent.yaml --print-fingerprint
+waldur-drim-agent -c drim-agent.yaml --print-fingerprint
 ```
 
 Anyone holding the package can check a report without Waldur (OpenSSL 3):
@@ -568,7 +590,7 @@ data), but it stays until its volume is flattened (`rbd flatten`, by the
 cloud's operators) or deleted. Then delete it:
 
 ```bash
-waldur_site_drim_agent offline cleanup-bases -c drim-agent.yaml --target <profile>
+waldur-drim-agent offline cleanup-bases -c drim-agent.yaml --target <profile>
 ```
 
 which deletes every `drim-base` image of the target project no volume clones
@@ -672,7 +694,7 @@ fails.
 ## Break-glass recovery without Waldur
 
 When Waldur itself is down, the agent can list, verify and recover packages
-from the package store alone, with `waldur_site_drim_agent offline …`. These
+from the package store alone, with `waldur-drim-agent offline …`. These
 commands never contact Waldur (no API client is even made); everything
 Waldur supplies online comes from the agent's configuration, the package and
 the operator instead.
@@ -695,7 +717,7 @@ agent, say, and test them before you need them:
 ```yaml
 offline:
   trusted_report_keys:          # validation reports signed by these vouch for a package
-    - SHA256:3b6f…              # waldur_site_drim_agent -c drim-agent.yaml --print-fingerprint
+    - SHA256:3b6f…              # waldur-drim-agent -c drim-agent.yaml --print-fingerprint
   log_dir: /var/log/drim-agent  # the local event log and a copy of each report
 ```
 
@@ -704,24 +726,24 @@ offline:
 ```bash
 # What the store holds: infosystems, complete revisions, index SHA-256,
 # size, disks, and the newest validation's verdict and signature.
-waldur_site_drim_agent offline list -c drim-agent.yaml [--store <uuid|bucket>] [--infosystem <id>]
+waldur-drim-agent offline list -c drim-agent.yaml [--store <uuid|bucket>] [--infosystem <id>]
 
 # Verify a revision without restoring anything: the index, every artifact's
 # SHA-256 (disks streamed, raw and compressed), the manifest against the
 # configured schema_path. Exit 0 intact and anchored, 1 a mismatch,
 # 3 intact but nothing vouches for it.
-waldur_site_drim_agent offline verify -c drim-agent.yaml --infosystem <id> \
+waldur-drim-agent offline verify -c drim-agent.yaml --infosystem <id> \
     [--revision <rev>|latest] [--index-sha256 <hex>]
 
 # Recover into a configured target.
-waldur_site_drim_agent offline recover -c drim-agent.yaml --infosystem <id> \
+waldur-drim-agent offline recover -c drim-agent.yaml --infosystem <id> \
     --target <profile> [--revision <rev>|latest] \
     --index-sha256 <hex> \
     --gates interactive|file|skip [--gates-file gates.yaml] [--operator <name>] \
     --yes-waldur-is-unavailable
 
 # Later: the offline recoveries recorded in the store, for Waldur to import.
-waldur_site_drim_agent offline reconcile -c drim-agent.yaml --infosystem <id>
+waldur-drim-agent offline reconcile -c drim-agent.yaml --infosystem <id>
 ```
 
 `--store` may be left out when one store is configured. `latest` is the
@@ -865,8 +887,8 @@ An offline recovery's `report.json` holds the same in `outcome`
 ## Running
 
 ```bash
-waldur_site_drim_agent -c drim-agent.yaml          # poll every poll_interval
-waldur_site_drim_agent -c drim-agent.yaml --once   # one poll, then exit
+waldur-drim-agent -c drim-agent.yaml          # poll every poll_interval
+waldur-drim-agent -c drim-agent.yaml --once   # one poll, then exit
 ```
 
 ### Logs
@@ -886,5 +908,5 @@ The log also goes to stderr. When the agent runs under `nohup` without
 every restart, losing what an interrupted operation wrote.
 
 ```bash
-nohup waldur_site_drim_agent -c drim-agent.yaml >> agent.log 2>&1 &
+nohup waldur-drim-agent -c drim-agent.yaml >> agent.log 2>&1 &
 ```

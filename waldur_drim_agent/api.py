@@ -20,6 +20,7 @@ READ_ATTEMPTS = 8
 class Unavailable(Exception):
     """Waldur did not answer (connection errors or 5xx) through every retry."""
 
+
 PROTOCOL_VERSION = "1.0"
 
 

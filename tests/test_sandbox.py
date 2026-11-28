@@ -2,14 +2,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from waldur_site_agent_drim import sandbox
+from waldur_drim_agent import sandbox
 
 PROBE = "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f"
 OTHER = "1e1e1e1e-1e1e-4e1e-8e1e-1e1e1e1e1e1e"
 
 
 def image(image_id, name, owner="p-admin", visibility="public", status="active"):
-    return SimpleNamespace(id=image_id, name=name, owner=owner, visibility=visibility, status=status)
+    return SimpleNamespace(
+        id=image_id, name=name, owner=owner, visibility=visibility, status=status
+    )
 
 
 class FakeImages:
@@ -33,7 +35,10 @@ def box_with(*images):
 def test_an_image_is_found_by_id_or_by_a_unique_name():
     assert box_with(image(PROBE, "Rocky 9")).image_id(PROBE) == PROBE
     assert box_with(image(PROBE, "Rocky 9")).image_id("Rocky 9") == PROBE
-    assert box_with(image(PROBE, "Rocky 9", owner="p-run", visibility="private")).image_id("Rocky 9") == PROBE
+    assert (
+        box_with(image(PROBE, "Rocky 9", owner="p-run", visibility="private")).image_id("Rocky 9")
+        == PROBE
+    )
 
 
 @pytest.mark.parametrize(
@@ -75,10 +80,14 @@ def test_a_409_on_image_delete_is_an_image_in_use_and_a_kept_base_is_tagged():
             calls.append(("tag", image_id, tag))
 
         def images(self, owner=None):
-            return [SimpleNamespace(id="i1", name="db-1-disk-0-base", tags=["drim-base"]),
-                    SimpleNamespace(id="i2", name="other", tags=[])]
+            return [
+                SimpleNamespace(id="i1", name="db-1-disk-0-base", tags=["drim-base"]),
+                SimpleNamespace(id="i2", name="other", tags=[]),
+            ]
 
-    box = sandbox.RecoveryTarget("op" * 16, "overcloud", project_id="p-dr", connect=lambda **kw: None)
+    box = sandbox.RecoveryTarget(
+        "op" * 16, "overcloud", project_id="p-dr", connect=lambda **kw: None
+    )
     box.conn = SimpleNamespace(image=Images())
     with pytest.raises(sandbox.ImageInUse):
         box.delete_image("i1")

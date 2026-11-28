@@ -6,9 +6,9 @@ import yaml
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from waldur_site_agent_drim import agent as agent_module
-from waldur_site_agent_drim import offline, package, signing
-from waldur_site_agent_drim.config import (
+from waldur_drim_agent import agent as agent_module
+from waldur_drim_agent import offline, package, signing
+from waldur_drim_agent.config import (
     AgentConfig,
     OfflineConfig,
     OpenStackConfig,
@@ -45,7 +45,11 @@ Point app.example.com at the recovered web tier."""
 def write_key(path):
     key = Ed25519PrivateKey.generate()
     path.write_bytes(
-        key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
     )
     return str(path)
 
@@ -57,8 +61,15 @@ def lab(tmp_path):
         waldur_api_url="http://waldur.invalid/api/",
         waldur_api_token="t",
         openstack=OpenStackConfig(allowed_projects=["p-sys"]),
-        stores=[StoreConfig(uuid="st1", bucket="drim-packages", endpoint="http://far:3900", access_key="k",
-                            secret_key="s")],
+        stores=[
+            StoreConfig(
+                uuid="st1",
+                bucket="drim-packages",
+                endpoint="http://far:3900",
+                access_key="k",
+                secret_key="s",
+            )
+        ],
         recovery=RecoveryConfig(
             targets={"dr-site": RecoveryTargetConfig(project_id="p-dr", external_network="public")},
             probe_image="Rocky 9",
@@ -71,11 +82,19 @@ def lab(tmp_path):
     backup_command = command("backup", BACKUP_TASK)
     manifest = package_manifest()
     manifest["metadata"]["runbook"] = RUNBOOK
-    manifest["spec"]["profiles"] = [{"name": "dr-site", "platform": {"vm": {"provider": "openstack"}}}]
+    manifest["spec"]["profiles"] = [
+        {"name": "dr-site", "platform": {"vm": {"provider": "openstack"}}}
+    ]
     manifest["spec"]["recovery"] = {
         "gates": [
             gate(APPROVAL, "before-transfer", "approval", approvalsRequired=2, timeoutSeconds=600),
-            gate(SECRET, "before-applications", "secret", secrets=["vault-unseal"], confirmationsRequired=1),
+            gate(
+                SECRET,
+                "before-applications",
+                "secret",
+                secrets=["vault-unseal"],
+                confirmationsRequired=1,
+            ),
             gate(MANUAL, "before-handover", "manual"),
         ]
     }
@@ -120,7 +139,11 @@ def lab(tmp_path):
 
 
 def recover(tool, stored, **kwargs):
-    args = {"index_sha256": stored["indexChecksum"], "waldur_is_unavailable": True, "operator": "olga"}
+    args = {
+        "index_sha256": stored["indexChecksum"],
+        "waldur_is_unavailable": True,
+        "operator": "olga",
+    }
     args.update(kwargs)
     return tool.recover(None, "sys", "dr-site", **args)
 
@@ -223,14 +246,21 @@ def test_an_interactive_recovery_clears_each_gate_with_named_people(lab):
     assert report["operator"] == "olga"
     decisions = {g["gate"]: g for g in report["gates"]}
     assert [a["by"] for a in decisions[APPROVAL]["actions"]] == ["bob", "carol"]
-    assert decisions[SECRET]["actions"][0] == {**decisions[SECRET]["actions"][0], "secret": "vault-unseal", "by": "dan"}
+    assert decisions[SECRET]["actions"][0] == {
+        **decisions[SECRET]["actions"][0],
+        "secret": "vault-unseal",
+        "by": "dan",
+    }
     assert decisions[MANUAL]["actions"][0]["by"] == "erin"
     assert all(g["decision"] == "cleared" and g["clearedAt"] for g in report["gates"])
     assert report["recovered"]["components"] == ["db-1", "web-1"]
     assert "Whoever runs the recovery does not count as an approver." in " ".join(lines)
     assert any("Point app.example.com" in line for line in lines)  # the gate's instructions
     # The events are kept beside the report.
-    events = [json.loads(line) for line in s3.objects[key.replace("report.json", "events.jsonl")].splitlines()]
+    events = [
+        json.loads(line)
+        for line in s3.objects[key.replace("report.json", "events.jsonl")].splitlines()
+    ]
     assert [e["event"] for e in events][:2] == ["accepted", "started"]
     assert events[-1]["event"] == "completed"
     assert [e["seq"] for e in events] == list(range(len(events)))
@@ -266,7 +296,10 @@ def test_a_tampered_disk_is_refused_before_anything_is_created(lab):
     assert recover(make(["bob", "carol"]), stored) == offline.EXIT_REFUSED
     assert boxes[0].made == []
     report, _ = report_of(s3, stored)
-    assert report["outcome"]["status"] == "failed" and report["outcome"]["reasonCode"] == "validation-failed"
+    assert (
+        report["outcome"]["status"] == "failed"
+        and report["outcome"]["reasonCode"] == "validation-failed"
+    )
     assert {g["decision"] for g in report["gates"]} == {"not-reached"}
 
 
@@ -292,7 +325,7 @@ def test_a_tampered_small_artifact_is_refused_before_anything_is_made(lab):
 def copy_revision(s3, stored, revision="2027-01-01T00-00-00Z"):
     old = f"sys/{stored['revision']}/"
     for key in [k for k in s3.objects if k.startswith(old)]:
-        s3.objects[f"sys/{revision}/" + key[len(old):]] = s3.objects[key]
+        s3.objects[f"sys/{revision}/" + key[len(old) :]] = s3.objects[key]
     return revision
 
 
@@ -334,7 +367,9 @@ def test_a_signed_validation_report_with_a_pinned_key_is_an_anchor(lab, tmp_path
 def test_a_validation_report_naming_another_index_or_badly_signed_is_no_anchor(lab, tmp_path):
     make, s3, boxes, _, config, stored = lab
     validator = write_key(tmp_path / "validator.pem")
-    config.offline.trusted_report_keys = [sign_validation(s3, stored, validator, index_sha="1" * 64)]
+    config.offline.trusted_report_keys = [
+        sign_validation(s3, stored, validator, index_sha="1" * 64)
+    ]
     with pytest.raises(offline.Refused):
         recover(make(), stored, index_sha256=None, gates_mode="skip")
     sign_validation(s3, stored, validator)
@@ -349,7 +384,10 @@ def test_trusting_the_store_is_allowed_only_explicitly_and_recorded(lab):
     make, s3, _, _, _, stored = lab
     with pytest.raises(offline.Refused):
         recover(make(), stored, index_sha256=None, gates_mode="skip")
-    assert recover(make(), stored, index_sha256=None, trust_store=True, gates_mode="skip") == offline.EXIT_OK
+    assert (
+        recover(make(), stored, index_sha256=None, trust_store=True, gates_mode="skip")
+        == offline.EXIT_OK
+    )
     report, _ = report_of(s3, stored)
     assert report["trust"] == {"anchor": "trust-store"}
     assert any("--trust-store" in w for w in report["warnings"])
@@ -368,18 +406,36 @@ def test_gates_from_a_file(lab, tmp_path):
     assert recover(make(), stored, gates_mode="file", gates_file=str(path)) == offline.EXIT_OK
     report, _ = report_of(s3, stored)
     approval = {g["gate"]: g for g in report["gates"]}[APPROVAL]
-    assert approval["actions"][0] == {"action": "approve", "by": "bob", "at": "2026-11-25T04:00:00Z"}
+    assert approval["actions"][0] == {
+        "action": "approve",
+        "by": "bob",
+        "at": "2026-11-25T04:00:00Z",
+    }
 
 
 @pytest.mark.parametrize(
     "decisions",
     [
         # A secret's value is never accepted.
-        [{"gate": SECRET, "action": "confirm", "secret": "vault-unseal", "by": "dan", "value": "s3cret"}],
+        [
+            {
+                "gate": SECRET,
+                "action": "confirm",
+                "secret": "vault-unseal",
+                "by": "dan",
+                "value": "s3cret",
+            }
+        ],
         # The same approver twice is one approval.
-        [{"gate": APPROVAL, "action": "approve", "by": "bob"}, {"gate": APPROVAL, "action": "approve", "by": "bob"}],
+        [
+            {"gate": APPROVAL, "action": "approve", "by": "bob"},
+            {"gate": APPROVAL, "action": "approve", "by": "bob"},
+        ],
         # The operator does not approve their own recovery.
-        [{"gate": APPROVAL, "action": "approve", "by": "olga"}, {"gate": APPROVAL, "action": "approve", "by": "bob"}],
+        [
+            {"gate": APPROVAL, "action": "approve", "by": "olga"},
+            {"gate": APPROVAL, "action": "approve", "by": "bob"},
+        ],
         [{"gate": "ffff" + "0" * 28, "action": "complete", "by": "erin"}],
     ],
 )
@@ -393,7 +449,9 @@ def test_a_gates_file_that_does_not_clear_every_gate_is_refused_up_front(lab, tm
     ]
     kinds = {d["gate"] for d in decisions}
     path = tmp_path / "gates.yaml"
-    path.write_text(yaml.safe_dump({"decisions": [d for d in complete if d["gate"] not in kinds] + decisions}))
+    path.write_text(
+        yaml.safe_dump({"decisions": [d for d in complete if d["gate"] not in kinds] + decisions})
+    )
     with pytest.raises(offline.Refused):
         recover(make(), stored, gates_mode="file", gates_file=str(path))
     assert boxes == []
@@ -457,27 +515,74 @@ def test_the_command_line_never_talks_to_waldur(lab, tmp_path, monkeypatch, caps
     monkeypatch.setattr(httpx.Client, "send", no_waldur)
     monkeypatch.setattr(agent_module.api_module, "WaldurDR", no_waldur)
     monkeypatch.setattr(package, "s3_client", lambda *a: s3)
-    monkeypatch.setattr(offline.Offline, "_target_box", lambda self, operation, target: boxes.append(
-        FakeTarget(operation)) or boxes[-1])
+    monkeypatch.setattr(
+        offline.Offline,
+        "_target_box",
+        lambda self, operation, target: boxes.append(FakeTarget(operation)) or boxes[-1],
+    )
     monkeypatch.setattr(offline.time, "sleep", lambda s: None)
     path = tmp_path / "agent.yaml"
     path.write_text(yaml.safe_dump(json.loads(config.model_dump_json())))
     base = ["offline"]
     assert agent_module.main([*base, "list", "-c", str(path)]) == 0
-    assert agent_module.main([*base, "verify", "-c", str(path), "--infosystem", "sys",
-                              "--index-sha256", stored["indexChecksum"]]) == 0
-    code = agent_module.main([*base, "recover", "-c", str(path), "--infosystem", "sys", "--target", "dr-site",
-                              "--gates", "skip", "--index-sha256", stored["indexChecksum"],
-                              "--yes-waldur-is-unavailable"])
+    assert (
+        agent_module.main(
+            [
+                *base,
+                "verify",
+                "-c",
+                str(path),
+                "--infosystem",
+                "sys",
+                "--index-sha256",
+                stored["indexChecksum"],
+            ]
+        )
+        == 0
+    )
+    code = agent_module.main(
+        [
+            *base,
+            "recover",
+            "-c",
+            str(path),
+            "--infosystem",
+            "sys",
+            "--target",
+            "dr-site",
+            "--gates",
+            "skip",
+            "--index-sha256",
+            stored["indexChecksum"],
+            "--yes-waldur-is-unavailable",
+        ]
+    )
     assert code == 0
     assert recovered(boxes[0]) == ["db-1", "web-1"]
-    assert agent_module.main([*base, "recover", "-c", str(path), "--infosystem", "sys", "--target", "dr-site",
-                              "--gates", "skip", "--index-sha256", stored["indexChecksum"]]) == offline.EXIT_REFUSED
+    assert (
+        agent_module.main(
+            [
+                *base,
+                "recover",
+                "-c",
+                str(path),
+                "--infosystem",
+                "sys",
+                "--target",
+                "dr-site",
+                "--gates",
+                "skip",
+                "--index-sha256",
+                stored["indexChecksum"],
+            ]
+        )
+        == offline.EXIT_REFUSED
+    )
     assert "REFUSED" in capsys.readouterr().err
 
 
 def test_cleanup_bases_deletes_the_bases_no_volume_clones_from(lab):
-    from waldur_site_agent_drim import sandbox as sandbox_module
+    from waldur_drim_agent import sandbox as sandbox_module
 
     make, _, boxes, lines, _, _ = lab
 
@@ -512,7 +617,10 @@ def test_the_report_says_why_and_the_log_has_the_incident(lab, caplog):
     assert outcome["cause"] == "artifact-mismatch"
     assert outcome["detail"]["artifact"] == "snapshots/vm/db-1/disk-1"
     assert any(outcome["incident"] in r.getMessage() and r.exc_info for r in caplog.records)
-    events = [json.loads(line) for line in s3.objects[key.replace("report.json", "events.jsonl")].splitlines()]
+    events = [
+        json.loads(line)
+        for line in s3.objects[key.replace("report.json", "events.jsonl")].splitlines()
+    ]
     assert events[-1]["detail"]["cause"] == "artifact-mismatch"
     assert any(outcome["incident"] in line for line in lines)
 
@@ -561,9 +669,23 @@ def test_offline_recovery_boots_the_application_tier_after_before_applications(l
 
     tool.say = record
     path = tmp_path / "gates.yaml"
-    path.write_text(yaml.safe_dump({"decisions": [{"gate": MANUAL, "action": "complete", "by": "erin"}]}))
-    assert tool.recover(None, "sys", "dr-site", revision=revision, gates_mode="file", gates_file=str(path),
-                        trust_store=True, waldur_is_unavailable=True, operator="olga") == offline.EXIT_OK
+    path.write_text(
+        yaml.safe_dump({"decisions": [{"gate": MANUAL, "action": "complete", "by": "erin"}]})
+    )
+    assert (
+        tool.recover(
+            None,
+            "sys",
+            "dr-site",
+            revision=revision,
+            gates_mode="file",
+            gates_file=str(path),
+            trust_store=True,
+            waldur_is_unavailable=True,
+            operator="olga",
+        )
+        == offline.EXIT_OK
+    )
     assert timeline == ["db", "jump", "gate", "app", "web", "bastion"]
 
 
@@ -601,9 +723,23 @@ def test_offline_recovery_stops_before_a_boot_level_of_spec_gates(lab, tmp_path)
 
     tool.say = record
     path = tmp_path / "gates.yaml"
-    path.write_text(yaml.safe_dump({"decisions": [{"gate": MANUAL, "action": "complete", "by": "erin"}]}))
-    assert tool.recover(None, "sys", "dr-site", revision=revision, gates_mode="file", gates_file=str(path),
-                        trust_store=True, waldur_is_unavailable=True, operator="olga") == offline.EXIT_OK
+    path.write_text(
+        yaml.safe_dump({"decisions": [{"gate": MANUAL, "action": "complete", "by": "erin"}]})
+    )
+    assert (
+        tool.recover(
+            None,
+            "sys",
+            "dr-site",
+            revision=revision,
+            gates_mode="file",
+            gates_file=str(path),
+            trust_store=True,
+            waldur_is_unavailable=True,
+            operator="olga",
+        )
+        == offline.EXIT_OK
+    )
     assert timeline == ["db", "app", "gate", "web", "bastion"]
     report, _ = report_of(s3, {"revision": revision})
     assert [(g["gate"], g["position"], g["level"], g["decision"]) for g in report["gates"]] == [

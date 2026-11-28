@@ -4,10 +4,10 @@ import logging
 
 import pytest
 
-from waldur_site_agent_drim import agent as agent_module
-from waldur_site_agent_drim import gates as gates_module
-from waldur_site_agent_drim.backup import Precondition
-from waldur_site_agent_drim.config import (
+from waldur_drim_agent import agent as agent_module
+from waldur_drim_agent import gates as gates_module
+from waldur_drim_agent.backup import Precondition
+from waldur_drim_agent.config import (
     AgentConfig,
     OpenStackConfig,
     StoreConfig,
@@ -58,7 +58,9 @@ def test_spec_gates_are_read_per_operation():
 
 def test_the_earlier_recovery_gates_are_recover_gates():
     found = {"spec": {"recovery": {"gates": [gate("a", "after-restore", "manual")]}}}
-    assert [(g["id"], g["operation"]) for g in gates_module.operation_gates(found, "recover")] == [("a", "recover")]
+    assert [(g["id"], g["operation"]) for g in gates_module.operation_gates(found, "recover")] == [
+        ("a", "recover")
+    ]
     assert gates_module.operation_gates(found, "validate") == []
     # spec.gates, when present, is what counts.
     found["spec"]["gates"] = [new_gate("b", "recover", "before-checks")]
@@ -85,7 +87,11 @@ def test_a_gate_this_operation_cannot_stop_at_is_refused(row, cause):
 
 
 def test_gates_of_other_operations_are_not_checked_by_this_one():
-    found = {"spec": {"gates": [new_gate("a", "failback", "before-decommission"), {"operation": "validate"}]}}
+    found = {
+        "spec": {
+            "gates": [new_gate("a", "failback", "before-decommission"), {"operation": "validate"}]
+        }
+    }
     assert gates_module.operation_gates(found, "recover") == []
 
 
@@ -123,7 +129,10 @@ def test_a_level_the_manifest_lacks_stops_after_the_last_level():
     found_plan = plan(found, apps, level)
     assert found_plan.stops == {}
     assert found_plan.after == [level, apps]
-    assert "before boot level 9, which the manifest does not have (its last is 4)" in found_plan.warnings[0]
+    assert (
+        "before boot level 9, which the manifest does not have (its last is 4)"
+        in found_plan.warnings[0]
+    )
 
 
 def test_before_level_and_before_applications_that_cannot_both_hold_are_refused():
@@ -136,7 +145,11 @@ def test_before_level_and_before_applications_that_cannot_both_hold_are_refused(
     # Before level 2, cache (level 1) boots; the jump host (level 2, needed by
     # no application) would come after it, past the before-applications stop.
     with pytest.raises(Precondition) as caught:
-        plan(found, new_gate(LEVEL, "recover", "before-level", level=2), new_gate(APPS, "recover", "before-applications"))
+        plan(
+            found,
+            new_gate(LEVEL, "recover", "before-level", level=2),
+            new_gate(APPS, "recover", "before-applications"),
+        )
     assert caught.value.cause == "unsupported-operation"
     assert caught.value.references == {"gate": APPS}
 
@@ -166,7 +179,9 @@ def test_a_recovery_stops_before_a_boot_level_with_only_the_lower_levels_made(se
 
     def command(uuid):
         if waldur.waiting_at() == LEVEL and not made_at_gate:
-            made_at_gate["servers"] = sorted(s["name"] for s in boxes[-1].servers.values() if not s["user_data"])
+            made_at_gate["servers"] = sorted(
+                s["name"] for s in boxes[-1].servers.values() if not s["user_data"]
+            )
         return read(uuid)
 
     waldur.command = command
@@ -196,7 +211,9 @@ def test_a_recovery_with_a_missing_level_stops_after_the_last_and_says_so(setup,
 
 def test_a_recovery_with_a_gate_it_cannot_stop_at_is_refused_before_anything(setup):  # noqa: F811
     make, boxes, config, _ = setup
-    agent, waldur, _ = recover_with(make, config, lab_shape(), [new_gate(TEARDOWN, "recover", "before-teardown")])
+    agent, waldur, _ = recover_with(
+        make, config, lab_shape(), [new_gate(TEARDOWN, "recover", "before-teardown")]
+    )
     agent.poll()
     event = waldur.events[-1]
     assert (event["event"], event["reasonCode"]) == ("failed", "precondition-failed")
@@ -207,7 +224,9 @@ def test_a_recovery_with_a_gate_it_cannot_stop_at_is_refused_before_anything(set
 def test_a_failback_is_refused_as_unsupported(setup):  # noqa: F811
     make, boxes, config, stored = setup
     cmd = command("failback", "f" * 32, {"profile": "dr-site", "recoveryRef": "r" * 32})
-    waldur = FakeWaldur([{"uuid": "f" * 32, "state": "PENDING", "last_seq": -1, "operation": "failback"}], cmd)
+    waldur = FakeWaldur(
+        [{"uuid": "f" * 32, "state": "PENDING", "last_seq": -1, "operation": "failback"}], cmd
+    )
     agent_module.Agent(config, waldur, FakeCloud, lambda *a: ReadableS3()).poll()
     event = waldur.events[-1]
     assert (event["event"], event["reasonCode"]) == ("failed", "precondition-failed")
@@ -223,14 +242,23 @@ def validating(key_path):  # noqa: F811
         waldur_api_url="http://waldur/api/",
         waldur_api_token="t",
         openstack=OpenStackConfig(allowed_projects=["p-sys"]),
-        stores=[StoreConfig(uuid="st1", bucket="drim-packages", endpoint="http://far:3900", access_key="k",
-                            secret_key="s")],
+        stores=[
+            StoreConfig(
+                uuid="st1",
+                bucket="drim-packages",
+                endpoint="http://far:3900",
+                access_key="k",
+                secret_key="s",
+            )
+        ],
         validation=ValidationConfig(probe_image="Rocky 9", probe_flavor="m1.small"),
         signing_key_path=key_path,
     )
     s3 = ReadableS3()
-    backup = FakeWaldur([{"uuid": VALIDATE_TASK, "state": "PENDING", "last_seq": -1}],
-                        command("backup", VALIDATE_TASK))
+    backup = FakeWaldur(
+        [{"uuid": VALIDATE_TASK, "state": "PENDING", "last_seq": -1}],
+        command("backup", VALIDATE_TASK),
+    )
     agent_module.Agent(config, backup, FakeCloud, lambda *a: s3).poll()
     assert backup.events[-2]["event"] == "package-stored"
     boxes = []
@@ -239,7 +267,9 @@ def validating(key_path):  # noqa: F811
     def make(rows, clear_after=1):
         cmd = command("validate", VALIDATE_TASK)
         cmd["manifest"]["spec"]["gates"] = rows
-        waldur = RecoverWaldur([{"uuid": VALIDATE_TASK, "state": "PENDING", "last_seq": -1}], cmd, clear_after)
+        waldur = RecoverWaldur(
+            [{"uuid": VALIDATE_TASK, "state": "PENDING", "last_seq": -1}], cmd, clear_after
+        )
 
         def factory(operation):
             boxes.append(FakeSandbox(operation))
@@ -249,8 +279,15 @@ def validating(key_path):  # noqa: F811
         def sleep(seconds):
             clock["now"] += seconds
 
-        agent = agent_module.Agent(config, waldur, FakeCloud, lambda *a: s3, factory, sleep=sleep,
-                                   clock=lambda: clock["now"])
+        agent = agent_module.Agent(
+            config,
+            waldur,
+            FakeCloud,
+            lambda *a: s3,
+            factory,
+            sleep=sleep,
+            clock=lambda: clock["now"],
+        )
         return agent, waldur
 
     return make, boxes
@@ -291,7 +328,11 @@ def test_a_validation_waits_at_its_gates_and_keeps_the_clone_until_cleared(valid
     assert names(waldur)[-2:] == ["validation-summary", "completed"]
     summary = waldur.events[-2]
     assert summary["verdict"] == "passed" and summary["tornDown"] is True
-    order = [e["instructionsRef"].rsplit("/", 1)[1] for e in waldur.events if e.get("state") == "WAITING_INPUT"]
+    order = [
+        e["instructionsRef"].rsplit("/", 1)[1]
+        for e in waldur.events
+        if e.get("state") == "WAITING_INPUT"
+    ]
     assert order == [TRANSFER, CHECKS, TEARDOWN]
     # Nothing made before the transfer gate cleared.
     assert seen[TRANSFER]["made"] == []
@@ -352,6 +393,10 @@ def test_a_validation_stops_at_before_level_and_before_applications_while_bootin
     seen = snapshot_while_waiting(waldur, boxes)
     agent.poll()
     assert names(waldur)[-1] == "completed"
-    order = [e["instructionsRef"].rsplit("/", 1)[1] for e in waldur.events if e.get("state") == "WAITING_INPUT"]
+    order = [
+        e["instructionsRef"].rsplit("/", 1)[1]
+        for e in waldur.events
+        if e.get("state") == "WAITING_INPUT"
+    ]
     assert order == [LEVEL, APPS, CHECKS]
     assert len(seen[LEVEL]["servers"]) == 2 and seen[LEVEL]["probes"] == 0

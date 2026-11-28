@@ -26,9 +26,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
-from waldur_site_agent_drim import package
-from waldur_site_agent_drim.failures import Precondition
-from waldur_site_agent_drim.cloud import Cloud, RbdReader, rbd_id
+from waldur_drim_agent import package
+from waldur_drim_agent.cloud import Cloud, RbdReader, rbd_id
+from waldur_drim_agent.failures import Precondition
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +39,6 @@ PROGRESS_SECONDS = 10
 
 class Aborted(Exception):
     """Waldur asked the operation to stop."""
-
 
 
 class _Stopped(Exception):
@@ -258,9 +257,7 @@ class Backup:
                     "source": {"volumeId": volume_id, "snapshotId": snapshot_id},
                 },
             )
-            self.log(
-                f"{path}: {entry['uncompressedSizeBytes']} B raw, {entry['sizeBytes']} B gzip"
-            )
+            self.log(f"{path}: {entry['uncompressedSizeBytes']} B raw, {entry['sizeBytes']} B gzip")
             report("stored", entry["uncompressedSizeBytes"])
         finally:
             if image_id is not None:
@@ -277,9 +274,7 @@ class Backup:
         manifest = copy.deepcopy(self.command["manifest"])
         store = self.command["store"]
         vms = self._vms(manifest)
-        quiesced = any(
-            (c.get("consistency") or {}).get("requested") == QUIESCED for c, _ in vms
-        )
+        quiesced = any((c.get("consistency") or {}).get("requested") == QUIESCED for c, _ in vms)
         writer = package.PackageWriter(
             self.s3, store["bucket"], manifest["metadata"]["id"], revision_now()
         )
@@ -296,7 +291,9 @@ class Backup:
                         rbd_id(volume_id)
                     except ValueError as e:
                         msg = f"{component['name']}: a volume id is not a Cinder id"
-                        raise Precondition(msg, "schema-invalid", component=component["name"]) from e
+                        raise Precondition(
+                            msg, "schema-invalid", component=component["name"]
+                        ) from e
         self._check_projects(vms)
         try:
             # --- snapshot: all of them together, as close in time as possible
@@ -347,7 +344,11 @@ class Backup:
                 "progress",
                 stage="upload",
                 progressPercent=96,
-                detail={"step": "finalizing", "itemsDone": len(snapshots), "itemsTotal": len(snapshots)},
+                detail={
+                    "step": "finalizing",
+                    "itemsDone": len(snapshots),
+                    "itemsTotal": len(snapshots),
+                },
             )
             writer.put("logs/backup.log", "\n".join(self.journal).encode() + b"\n", "text/plain")
             stored = writer.finish(
@@ -361,11 +362,11 @@ class Backup:
                     ),
                 },
                 producer={
-                    "name": "waldur-site-agent DRIM service",
+                    "name": "waldur-drim-agent",
                     "version": self.producer_version,
                 },
                 tools={
-                    "waldur-site-agent-drim": self.producer_version,
+                    "waldur-drim-agent": self.producer_version,
                     "export": (
                         "rbd export-diff from zero of the cinder snapshot, rebuilt as raw"
                         if self.rbd and self.rbd.mode == "diff"

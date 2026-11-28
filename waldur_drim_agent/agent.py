@@ -3,7 +3,7 @@
 Run it where the cloud's APIs and the package store are near, for example on
 an OpenStack director::
 
-    waldur_site_drim_agent -c drim-agent.yaml
+    waldur-drim-agent -c drim-agent.yaml
 
 Operations are executed one at a time. Fetching an operation claims it for
 the agent's Waldur user (§9.2). An operation found still running when the agent
@@ -20,22 +20,21 @@ import time
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Callable, Optional
 
-from waldur_site_agent_drim import api as api_module
-from waldur_site_agent_drim import config as config_module
-from waldur_site_agent_drim import failures, offline, package, recover, sandbox, signing, validate
-from waldur_site_agent_drim.backup import Aborted, Backup, Precondition
-from waldur_site_agent_drim.cloud import Cloud, RbdReader
+from waldur_drim_agent import api as api_module
+from waldur_drim_agent import config as config_module
+from waldur_drim_agent import failures, offline, package, recover, sandbox, signing, validate
+from waldur_drim_agent.backup import Aborted, Backup, Precondition
+from waldur_drim_agent.cloud import Cloud, RbdReader
 
-logger = logging.getLogger("waldur_site_agent_drim")
+logger = logging.getLogger("waldur_drim_agent")
 
 
 def producer_version() -> str:
     """This plugin's version, recorded in each package."""
     try:
-        return version("waldur-site-agent-drim")
+        return version("waldur-drim-agent")
     except PackageNotFoundError:
         return "unknown"
-
 
 
 class Agent:
@@ -136,7 +135,9 @@ class Agent:
             role=settings.member_role,
         )
 
-    def _recovery_target(self, operation: str, target: config_module.RecoveryTargetConfig) -> sandbox.RecoveryTarget:
+    def _recovery_target(
+        self, operation: str, target: config_module.RecoveryTargetConfig
+    ) -> sandbox.RecoveryTarget:
         return sandbox.RecoveryTarget(
             operation,
             self.config.openstack.cloud,
@@ -227,7 +228,11 @@ class Agent:
         )
 
     def _validation(
-        self, command: dict[str, Any], emit: Callable[..., Any], abort: Callable[[], bool], uuid: str
+        self,
+        command: dict[str, Any],
+        emit: Callable[..., Any],
+        abort: Callable[[], bool],
+        uuid: str,
     ) -> validate.Validation:
         settings = self.config.validation
         if settings is None:
@@ -385,7 +390,7 @@ def print_fingerprint(config: config_module.AgentConfig) -> int:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
-    """The ``waldur_site_drim_agent`` command."""
+    """The ``waldur-drim-agent`` command."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("-c", "--config", help="the agent's YAML configuration")
     parser.add_argument("--once", action="store_true", help="poll once and exit")

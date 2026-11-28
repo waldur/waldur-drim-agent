@@ -6,8 +6,8 @@ import threading
 
 import pytest
 
-from waldur_site_agent_drim import package, rbddiff
-from waldur_site_agent_drim.cloud import RbdReader
+from waldur_drim_agent import package, rbddiff
+from waldur_drim_agent.cloud import RbdReader
 
 MiB = 1024 * 1024
 VOL = "11111111-1111-4111-8111-111111111111"
@@ -41,7 +41,12 @@ def raw_of(size, extents):
 
 def test_a_diff_from_zero_rebuilds_the_raw_disk_exactly():
     size = 10 * MiB + 123
-    extents = [(0, b"boot" * 1000), (3 * MiB, 64), (5 * MiB, b"\x01" * (5 * MiB)), (10 * MiB + 100, b"tail")]
+    extents = [
+        (0, b"boot" * 1000),
+        (3 * MiB, 64),
+        (5 * MiB, b"\x01" * (5 * MiB)),
+        (10 * MiB + 100, b"tail"),
+    ]
     raw = b"".join(rbddiff.raw_chunks(io.BytesIO(diff_stream(size, extents))))
     assert len(raw) == size
     assert hashlib.sha256(raw).digest() == hashlib.sha256(raw_of(size, extents)).digest()
@@ -90,19 +95,33 @@ def test_the_reader_runs_export_diff_and_yields_raw():
 
     reader = RbdReader("volumes", ["ssh", "ctrl", "rbd --id drim"], popen=popen)
     raw = b"".join(reader.chunks(VOL, SNAP))
-    assert calls == [["ssh", "ctrl", "rbd --id drim", "export-diff", "--no-progress", f"volumes/volume-{VOL}@snapshot-{SNAP}", "-"]]
+    assert calls == [
+        [
+            "ssh",
+            "ctrl",
+            "rbd --id drim",
+            "export-diff",
+            "--no-progress",
+            f"volumes/volume-{VOL}@snapshot-{SNAP}",
+            "-",
+        ]
+    ]
     assert raw == raw_of(4 * MiB, extents)
 
 
 def test_export_mode_passes_the_bytes_through():
-    reader = RbdReader("volumes", ["rbd"], mode="export", popen=lambda argv, **kw: Process(b"raw" * 10))
+    reader = RbdReader(
+        "volumes", ["rbd"], mode="export", popen=lambda argv, **kw: Process(b"raw" * 10)
+    )
     assert reader.argv(VOL, SNAP)[1] == "export"
     assert b"".join(reader.chunks(VOL, SNAP)) == b"raw" * 10
 
 
 def test_a_failing_rbd_is_an_error_with_its_message():
     reader = RbdReader(
-        "volumes", ["rbd"], mode="export",
+        "volumes",
+        ["rbd"],
+        mode="export",
         popen=lambda argv, **kw: Process(b"", code=2, stderr=b"rbd: error opening image"),
     )
     with pytest.raises(RuntimeError, match="error opening image"):
