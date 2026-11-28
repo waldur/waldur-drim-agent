@@ -419,7 +419,8 @@ def test_rbd_reads_the_cinder_snapshot_without_temporaries(setup, monkeypatch):
     )
     agent.poll()
     assert events(waldur)[-1] == "completed"
-    assert FakeProcess.calls[0] == [
+    # Disks are read in parallel, so the exports start in any order.
+    assert [
         "ssh",
         "ctrl",
         "rbd",
@@ -427,7 +428,7 @@ def test_rbd_reads_the_cinder_snapshot_without_temporaries(setup, monkeypatch):
         "--no-progress",
         f"volumes/volume-{VOL_WEB}@snapshot-{SNAPSHOT_IDS[0]}",
         "-",
-    ]
+    ] in FakeProcess.calls
     # Only the snapshots were made, and deleted.
     cloud = clouds[0]
     assert cloud.made == SNAPSHOT_IDS[:3]
