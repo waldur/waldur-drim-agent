@@ -319,6 +319,36 @@ def test_a_store_without_credentials_fails_the_precondition(setup):
     assert clouds == []
 
 
+@pytest.mark.parametrize("mode", ["client-side"])
+def test_a_store_asking_for_unimplemented_encryption_is_refused(setup, mode):
+    make, s3, clouds, _ = setup
+    cmd = command()
+    cmd["store"] = {**cmd["store"], "encryption": mode}
+    agent, waldur = make(cmd)
+    agent.poll()
+    event = waldur.events[-1]
+    assert event["reasonCode"] == "precondition-failed"
+    assert event["detail"]["cause"] == "store-not-configured"
+    # Refused before the cloud or the store was touched.
+    assert clouds == []
+    assert s3.objects == {}
+
+
+@pytest.mark.parametrize(
+    ("setting", "recorded"), [("sse-kms", "sse-kms"), ("none", "none"), (None, "none")]
+)
+def test_a_package_records_only_the_encryption_that_holds(setup, setting, recorded):
+    make, s3, _, _ = setup
+    cmd = command()
+    cmd["store"] = {**cmd["store"], "encryption": setting}
+    agent, waldur = make(cmd)
+    agent.poll()
+    assert events(waldur)[-1] == "completed"
+    stored = waldur.events[-2]
+    index = json.loads(s3.objects[f"sys/{stored['revision']}/index.json"])
+    assert index["encryption"] == {"mode": recorded}
+
+
 def test_other_operations_are_refused(setup):
     make, _, _, _ = setup
     agent, waldur = make(command(operation="restore"))

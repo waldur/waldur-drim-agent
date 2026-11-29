@@ -54,6 +54,13 @@ with `precondition-failed` rather than being followed. The OpenStack
 credentials come from `clouds.yaml` and must be able to snapshot the
 infosystem's volumes and, for `quiesced`, stop and start its servers.
 
+The agent doesn't encrypt packages yet. A backup to a store whose encryption
+is `client-side` in Waldur is refused (`precondition-failed`, cause
+`store-not-configured`) before anything is touched, because the package would
+be written in plain text. With `sse-kms`, the store's own server-side
+encryption, configured on the bucket, is what protects the data, and packages
+record it as such. Any other setting is recorded as `none`.
+
 
 # Parallel disks
 
