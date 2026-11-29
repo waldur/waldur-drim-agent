@@ -23,7 +23,7 @@ from typing import Any, Callable, Optional
 from waldur_drim_agent import api as api_module
 from waldur_drim_agent import config as config_module
 from waldur_drim_agent import failures, offline, package, recover, sandbox, signing, validate
-from waldur_drim_agent.backup import Aborted, Backup, Precondition
+from waldur_drim_agent.backup import Aborted, Backup, Precondition, refuse_unapplied_encryption
 from waldur_drim_agent.cloud import Cloud, RbdReader
 
 logger = logging.getLogger("waldur_drim_agent")
@@ -301,6 +301,7 @@ class Agent:
             if kind != "backup":
                 msg = f"this DR service cannot {kind} yet"
                 raise Precondition(msg, "unsupported-operation")
+            refuse_unapplied_encryption(command.get("store") or {})
             s3 = self._s3(command)
             stored = Backup(
                 command,

@@ -45,6 +45,29 @@ class _Stopped(Exception):
     """Another disk failed or the run was aborted; this one stops quietly."""
 
 
+# What a store's encryption setting means for this agent. It encrypts
+# nothing itself yet: "sse-kms" is the store's own server-side encryption,
+# which the agent records but does not apply.
+SERVER_SIDE = "sse-kms"
+CLIENT_SIDE = "client-side"
+
+
+def refuse_unapplied_encryption(store: dict[str, Any]) -> None:
+    """Refuse a backup to a store that asks for client-side encryption: the
+    package would be written in plain text and labelled encrypted."""
+    if store.get("encryption") == CLIENT_SIDE:
+        msg = (
+            "the store asks for client-side encryption, which this DR service "
+            "does not implement; nothing was written"
+        )
+        raise Precondition(msg, "store-not-configured", resource="store")
+
+
+def recorded_encryption(store: dict[str, Any]) -> str:
+    """The encryption a package records: only what holds for its bytes."""
+    return SERVER_SIDE if store.get("encryption") == SERVER_SIDE else "none"
+
+
 def revision_now() -> str:
     """A revision name from the current time."""
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H-%M-%SZ")
@@ -376,7 +399,7 @@ class Backup:
                     ),
                     "compression": "zlib gzip, level 1",
                 },
-                encryption=store.get("encryption") or "none",
+                encryption=recorded_encryption(store),
                 schema_path=self.schema_path,
             )
             stored["consistency"] = {c["name"]: c["consistency"] for c, _ in vms}
