@@ -47,7 +47,7 @@ class _Stopped(Exception):
 
 # What a store's encryption setting means for this agent. It encrypts
 # nothing itself yet: "sse-kms" is the store's own server-side encryption,
-# which the agent records but does not apply.
+# which the agent asks for on every object and the store must confirm.
 SERVER_SIDE = "sse-kms"
 CLIENT_SIDE = "client-side"
 
@@ -60,12 +60,19 @@ def refuse_unapplied_encryption(store: dict[str, Any]) -> None:
             "the store asks for client-side encryption, which this DR service "
             "does not implement; nothing was written"
         )
-        raise Precondition(msg, "store-not-configured", resource="store")
+        raise Precondition(msg, "unsupported-operation", resource="store")
 
 
 def recorded_encryption(store: dict[str, Any]) -> str:
     """The encryption a package records: only what holds for its bytes."""
     return SERVER_SIDE if store.get("encryption") == SERVER_SIDE else "none"
+
+
+def store_encryption(store: dict[str, Any]) -> dict[str, str]:
+    """What every write to the store asks for, so that the record holds."""
+    if store.get("encryption") != SERVER_SIDE:
+        return {}
+    return package.server_side_encryption(store.get("kms_key_id"))
 
 
 def revision_now() -> str:
@@ -299,7 +306,11 @@ class Backup:
         vms = self._vms(manifest)
         quiesced = any((c.get("consistency") or {}).get("requested") == QUIESCED for c, _ in vms)
         writer = package.PackageWriter(
-            self.s3, store["bucket"], manifest["metadata"]["id"], revision_now()
+            self.s3,
+            store["bucket"],
+            manifest["metadata"]["id"],
+            revision_now(),
+            store_encryption(store),
         )
         snapshots: list[str] = []
         volumes: list[str] = []
