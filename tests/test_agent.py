@@ -103,11 +103,20 @@ class FakeS3:
     def __init__(self):
         self.objects, self.uploads = {}, {}
         self.endpoint = None
+        # A store without SSE-KMS takes the request and ignores it.
+        self.sse_kms = True
+        self.encryption_asked = {}
 
-    def create_multipart_upload(self, Bucket, Key, ContentType=None):
+    def _encrypt(self, key, sse):
+        self.encryption_asked[key] = sse
+        if sse and self.sse_kms:
+            return {"ServerSideEncryption": sse["ServerSideEncryption"]}
+        return {}
+
+    def create_multipart_upload(self, Bucket, Key, ContentType=None, **sse):
         upload_id = f"u{len(self.uploads)}-{Key}"
         self.uploads[upload_id] = (Key, {})
-        return {"UploadId": upload_id}
+        return {"UploadId": upload_id, **self._encrypt(Key, sse)}
 
     def upload_part(self, Bucket, Key, UploadId, PartNumber, Body):
         self.uploads[UploadId][1][PartNumber] = Body
@@ -120,8 +129,12 @@ class FakeS3:
     def abort_multipart_upload(self, Bucket, Key, UploadId):
         self.uploads.pop(UploadId, None)
 
-    def put_object(self, Bucket, Key, Body, ContentType=None):
+    def put_object(self, Bucket, Key, Body, ContentType=None, **sse):
         self.objects[Key] = Body
+        return self._encrypt(Key, sse)
+
+    def delete_object(self, Bucket, Key):
+        self.objects.pop(Key, None)
 
 
 class FakeCloud:
@@ -319,16 +332,15 @@ def test_a_store_without_credentials_fails_the_precondition(setup):
     assert clouds == []
 
 
-@pytest.mark.parametrize("mode", ["client-side"])
-def test_a_store_asking_for_unimplemented_encryption_is_refused(setup, mode):
+def test_a_store_asking_for_client_side_encryption_is_refused(setup):
     make, s3, clouds, _ = setup
     cmd = command()
-    cmd["store"] = {**cmd["store"], "encryption": mode}
+    cmd["store"] = {**cmd["store"], "encryption": "client-side"}
     agent, waldur = make(cmd)
     agent.poll()
     event = waldur.events[-1]
     assert event["reasonCode"] == "precondition-failed"
-    assert event["detail"]["cause"] == "store-not-configured"
+    assert event["detail"]["cause"] == "unsupported-operation"
     # Refused before the cloud or the store was touched.
     assert clouds == []
     assert s3.objects == {}
@@ -347,6 +359,46 @@ def test_a_package_records_only_the_encryption_that_holds(setup, setting, record
     stored = waldur.events[-2]
     index = json.loads(s3.objects[f"sys/{stored['revision']}/index.json"])
     assert index["encryption"] == {"mode": recorded}
+
+
+def test_sse_kms_is_asked_for_on_every_object(setup):
+    make, s3, _, _ = setup
+    cmd = command()
+    cmd["store"] = {**cmd["store"], "encryption": "sse-kms"}
+    agent, waldur = make(cmd)
+    agent.config.stores[0] = agent.config.stores[0].model_copy(update={"kms_key_id": "key-1"})
+    agent.poll()
+    assert events(waldur)[-1] == "completed"
+    assert s3.objects
+    assert set(s3.encryption_asked) == set(s3.objects)
+    assert all(
+        sse == {"ServerSideEncryption": "aws:kms", "SSEKMSKeyId": "key-1"}
+        for sse in s3.encryption_asked.values()
+    )
+
+
+def test_a_store_that_does_not_confirm_sse_kms_fails_the_backup(setup):
+    make, s3, clouds, _ = setup
+    s3.sse_kms = False
+    cmd = command()
+    cmd["store"] = {**cmd["store"], "encryption": "sse-kms"}
+    agent, waldur = make(cmd)
+    agent.poll()
+    event = waldur.events[-1]
+    assert event["reasonCode"] == "precondition-failed"
+    assert event["detail"]["cause"] == "unsupported-operation"
+    # No plain text is left behind, and nothing in the cloud either.
+    assert s3.objects == {}
+    assert s3.uploads == {}
+    assert all(sorted(c.made) == sorted(c.deleted) for c in clouds)
+
+
+def test_without_sse_kms_nothing_is_asked_of_the_store(setup):
+    make, s3, _, _ = setup
+    agent, waldur = make()
+    agent.poll()
+    assert events(waldur)[-1] == "completed"
+    assert not any(s3.encryption_asked.values())
 
 
 def test_other_operations_are_refused(setup):

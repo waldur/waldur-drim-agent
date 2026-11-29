@@ -16,6 +16,7 @@ stores:
     region: garage
     access_key: <key id>
     secret_key: <secret>
+    # kms_key_id: <key id>             # optional: the SSE-KMS key; unset, the bucket's default
 # optional: the DRIM JSON schema manifests are checked against and each package
 # ships in its representation-info. Defaults to the copy of the specification's
 # schema bundled with the agent; null skips the check (see recovery.md, Schema)
@@ -54,12 +55,17 @@ with `precondition-failed` rather than being followed. The OpenStack
 credentials come from `clouds.yaml` and must be able to snapshot the
 infosystem's volumes and, for `quiesced`, stop and start its servers.
 
-The agent doesn't encrypt packages yet. A backup to a store whose encryption
-is `client-side` in Waldur is refused (`precondition-failed`, cause
-`store-not-configured`) before anything is touched, because the package would
-be written in plain text. With `sse-kms`, the store's own server-side
-encryption, configured on the bucket, is what protects the data, and packages
-record it as such. Any other setting is recorded as `none`.
+The agent doesn't encrypt packages itself yet. A backup to a store whose
+encryption is `client-side` in Waldur is refused (`precondition-failed`, cause
+`unsupported-operation`) before anything is touched, because the package would
+be written in plain text.
+
+With `sse-kms`, the agent asks the store to encrypt every object it writes
+(`ServerSideEncryption: aws:kms`, with `kms_key_id` when set) and checks that
+the store confirms it. A store that doesn't, for example one without SSE-KMS
+that ignores the request, fails the backup with the same cause, and the
+unconfirmed object is removed. Only then does the package record
+`sse-kms`. Any other setting is recorded as `none`.
 
 
 # Parallel disks

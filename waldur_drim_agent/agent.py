@@ -219,6 +219,8 @@ class Agent:
             raise Precondition(msg, "store-mismatch", resource="store")
         # From here on the configured store is the only one used.
         command["store"] = {**named, "bucket": store.bucket, "endpoint": store.endpoint}
+        if store.kms_key_id:
+            command["store"]["kms_key_id"] = store.kms_key_id
         return self.s3_factory(
             store.endpoint,
             store.region or named.get("region") or "",

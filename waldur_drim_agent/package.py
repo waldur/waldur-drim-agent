@@ -18,6 +18,8 @@ from typing import Any, Optional
 
 import yaml
 
+from waldur_drim_agent.failures import Precondition
+
 PACKAGE_FORMAT_VERSION = "2.0.0"
 # What may become part of an object key: names from Waldur and from a
 # package's own index are checked against these before use.
@@ -78,15 +80,47 @@ def s3_client(endpoint: str, region: str, access_key: str, secret_key: str, veri
     )
 
 
+SSE_KMS = "aws:kms"
+
+
+def server_side_encryption(kms_key_id: Optional[str] = None) -> dict[str, str]:
+    """The arguments that ask the store to encrypt an object with SSE-KMS."""
+    args = {"ServerSideEncryption": SSE_KMS}
+    if kms_key_id:
+        args["SSEKMSKeyId"] = kms_key_id
+    return args
+
+
+def _confirmed(response: dict[str, Any], sse: dict[str, str]) -> bool:
+    """Whether the store says it encrypted what was asked to be encrypted.
+
+    A store without SSE-KMS may ignore the request; trusting it would label
+    plain text as encrypted.
+    """
+    return not sse or response.get("ServerSideEncryption") == SSE_KMS
+
+
+def _not_encrypted() -> Precondition:
+    msg = "the store did not confirm server-side encryption (SSE-KMS) of a package object"
+    return Precondition(msg, "unsupported-operation", resource="store")
+
+
 class StreamedArtifact:
     """One artifact uploaded as gzip through a multipart upload."""
 
-    def __init__(self, client: Any, bucket: str, key: str) -> None:
+    def __init__(
+        self, client: Any, bucket: str, key: str, sse: Optional[dict[str, str]] = None
+    ) -> None:
         """Open the multipart upload."""
         self.client, self.bucket, self.key = client, bucket, key
-        self.upload_id = client.create_multipart_upload(
-            Bucket=bucket, Key=key, ContentType="application/gzip"
-        )["UploadId"]
+        sse = sse or {}
+        response = client.create_multipart_upload(
+            Bucket=bucket, Key=key, ContentType="application/gzip", **sse
+        )
+        self.upload_id = response["UploadId"]
+        if not _confirmed(response, sse):
+            client.abort_multipart_upload(Bucket=bucket, Key=key, UploadId=self.upload_id)
+            raise _not_encrypted()
         # wbits 31: a gzip container, which importers recognise.
         self.compressor = zlib.compressobj(1, zlib.DEFLATED, 31)
         self.raw_hash, self.sent_hash = hashlib.sha256(), hashlib.sha256()
@@ -175,9 +209,16 @@ class StreamedArtifact:
 class PackageWriter:
     """The objects of one revision under ``<infosystem-id>/<revision>/``."""
 
-    def __init__(self, client: Any, bucket: str, infosystem_id: str, revision: str) -> None:
-        """Start an empty revision."""
-        self.client, self.bucket = client, bucket
+    def __init__(
+        self,
+        client: Any,
+        bucket: str,
+        infosystem_id: str,
+        revision: str,
+        sse: Optional[dict[str, str]] = None,
+    ) -> None:
+        """Start an empty revision; ``sse`` asks the store to encrypt every object."""
+        self.client, self.bucket, self.sse = client, bucket, sse or {}
         self.revision = _checked("revision", revision, is_revision(revision))
         infosystem_id = _checked(
             "infosystem id", infosystem_id, bool(INFOSYSTEM_ID.match(str(infosystem_id)))
@@ -191,16 +232,24 @@ class PackageWriter:
 
     def stream(self, path: str) -> StreamedArtifact:
         """A streamed artifact at ``path``; ``add_streamed`` it when done."""
-        return StreamedArtifact(self.client, self.bucket, self.key(path))
+        return StreamedArtifact(self.client, self.bucket, self.key(path), self.sse)
 
     def add_streamed(self, path: str, entry: dict[str, Any]) -> None:
         """List a finished streamed artifact in the index."""
         self.artifacts[path] = entry
 
     def _put_raw(self, path: str, data: bytes, content_type: str) -> None:
-        self.client.put_object(
-            Bucket=self.bucket, Key=self.key(path), Body=data, ContentType=content_type
+        response = self.client.put_object(
+            Bucket=self.bucket,
+            Key=self.key(path),
+            Body=data,
+            ContentType=content_type,
+            **self.sse,
         )
+        if not _confirmed(response, self.sse):
+            # Not left behind as plain text under an encrypted store's prefix.
+            self.client.delete_object(Bucket=self.bucket, Key=self.key(path))
+            raise _not_encrypted()
 
     def put(self, path: str, data: bytes, content_type: str) -> None:
         """A small artifact, uncompressed."""

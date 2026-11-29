@@ -32,6 +32,9 @@ class StoreConfig(BaseModel):
     access_key: str
     secret_key: str
     verify_ssl: bool = True
+    # The KMS key for SSE-KMS, when the store's encryption is "sse-kms";
+    # unset, the bucket's default key.
+    kms_key_id: Optional[str] = None
 
 
 class OpenStackConfig(BaseModel):
