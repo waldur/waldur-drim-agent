@@ -187,6 +187,9 @@ class FakeCloud:
 @pytest.fixture
 def setup():
     config = AgentConfig(
+        # The fixtures build minimal manifests, not schema-complete ones; the
+        # schema check has tests of its own.
+        schema_path=None,
         waldur_api_url="http://waldur/api/",
         waldur_api_token="t",
         openstack=OpenStackConfig(allowed_projects=["p-sys"]),
@@ -672,6 +675,9 @@ def test_the_log_file_survives_a_restart_and_rotates(tmp_path):
 
     log = tmp_path / "agent.log"
     config = AgentConfig(
+        # The fixtures build minimal manifests, not schema-complete ones; the
+        # schema check has tests of its own.
+        schema_path=None,
         waldur_api_url="http://w/",
         waldur_api_token="t",
         stores=[],

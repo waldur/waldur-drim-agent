@@ -16,9 +16,10 @@ stores:
     region: garage
     access_key: <key id>
     secret_key: <secret>
-# optional: the DRIM JSON schema, shipped in each package's representation-info;
-# it must define spec.gates (see recovery.md, Schema)
-schema_path: /opt/drim-spec/schema/drim-v1beta1.json
+# optional: the DRIM JSON schema manifests are checked against and each package
+# ships in its representation-info. Defaults to the copy of the specification's
+# schema bundled with the agent; null skips the check (see recovery.md, Schema)
+# schema_path: /path/to/manifest.schema.json
 ```
 
 `waldur_api_token` is the token of the agent's own Waldur account. What the

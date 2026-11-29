@@ -37,7 +37,7 @@ waldur-drim-agent offline list -c drim-agent.yaml [--store <uuid|bucket>] [--inf
 
 # Verify a revision without restoring anything: the index, every artifact's
 # SHA-256 (disks streamed, raw and compressed), the manifest against the
-# configured schema_path. Exit 0 intact and anchored, 1 a mismatch,
+# schema_path (by default the bundled DRIM schema). Exit 0 intact and anchored, 1 a mismatch,
 # 3 intact but nothing vouches for it.
 waldur-drim-agent offline verify -c drim-agent.yaml --infosystem <id> \
     [--revision <rev>|latest] [--index-sha256 <hex>]

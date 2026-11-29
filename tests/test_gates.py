@@ -239,6 +239,9 @@ def test_a_failback_is_refused_as_unsupported(setup):  # noqa: F811
 @pytest.fixture
 def validating(key_path):  # noqa: F811
     config = AgentConfig(
+        # The fixtures build minimal manifests, not schema-complete ones; the
+        # schema check has tests of its own.
+        schema_path=None,
         waldur_api_url="http://waldur/api/",
         waldur_api_token="t",
         openstack=OpenStackConfig(allowed_projects=["p-sys"]),

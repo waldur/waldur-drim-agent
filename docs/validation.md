@@ -18,7 +18,7 @@ Four levels run in order, each timed, each made of checks that can fail:
 1. **package**:
    - `index.json` against `parameters.indexChecksum` when Waldur sends it;
    - every small artifact's size and SHA-256;
-   - the manifest against the DRIM schema at the configured `schema_path`
+   - the manifest against the DRIM schema at `schema_path` (by default the copy bundled with the agent)
      (never the copy the package ships in `representation-info/`, which
      anyone who can write to the store could replace); `skipped` without it;
    - every disk's compressed and raw SHA-256, checked while it streams,

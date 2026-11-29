@@ -58,6 +58,9 @@ def write_key(path):
 def lab(tmp_path):
     s3 = ReadableS3()
     config = AgentConfig(
+        # The fixtures build minimal manifests, not schema-complete ones; the
+        # schema check has tests of its own.
+        schema_path=None,
         waldur_api_url="http://waldur.invalid/api/",
         waldur_api_token="t",
         openstack=OpenStackConfig(allowed_projects=["p-sys"]),

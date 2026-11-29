@@ -73,9 +73,6 @@ stores:
     region: garage
     access_key: <key id>
     secret_key: <secret>
-# optional: the DRIM JSON schema, shipped in each package's representation-info;
-# it must define spec.gates (see Recovery → Schema)
-schema_path: /opt/drim-spec/schema/drim-v1beta1.json
 ```
 
 The agent only touches servers and volumes in `openstack.allowed_projects`,
