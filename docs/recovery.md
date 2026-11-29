@@ -246,7 +246,9 @@ in the target project, and reported failed.
 
 Packages backed up from a policy with gates carry `spec.gates` (older ones
 `spec.recovery`) in their manifest, and each package ships the schema at
-`schema_path`. Point `schema_path` at the current DRIM v1beta1 schema, which
-defines `spec.gates` (`$defs.gate`): with an older one, `spec` refuses the
-extra property and a validation's `manifest-schema` check of such a package
-fails.
+`schema_path`. By default that is the copy of the
+[DRIM specification's](https://github.com/waldur/drim-spec) `drim/v1beta1`
+manifest schema bundled with the agent (`waldur_drim_agent/spec/`, pinned in
+`SPEC.json`), which defines `spec.gates` (`$defs.gate`). Pointing
+`schema_path` at an older schema makes `spec` refuse the extra property, and a
+validation's `manifest-schema` check of such a package fails.

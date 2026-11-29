@@ -8,6 +8,9 @@ from typing import Literal, Optional
 import yaml
 from pydantic import BaseModel, Field, model_validator
 
+# The DRIM manifest schema, copied from the specification (spec/SPEC.json).
+BUNDLED_SCHEMA = Path(__file__).parent / "spec" / "manifest.schema.json"
+
 
 class StoreConfig(BaseModel):
     """Credentials for a package store, which Waldur never hands out.
@@ -210,8 +213,10 @@ class AgentConfig(BaseModel):
     # When set, disks are read from Ceph instead of through Glance.
     rbd: Optional[RbdConfig] = None
     stores: list[StoreConfig]
-    # The DRIM JSON schema to ship in each package's representation-info.
-    schema_path: Optional[str] = None
+    # The DRIM JSON schema manifests are checked against and that each package
+    # ships in its representation-info. Defaults to the copy of the DRIM
+    # specification's schema bundled with the agent; null skips the check.
+    schema_path: Optional[str] = str(BUNDLED_SCHEMA)
     # Restoring a package to validate it; without it validations are refused.
     validation: Optional[ValidationConfig] = None
     # Recovering into a DR profile's target; without it recoveries are refused.

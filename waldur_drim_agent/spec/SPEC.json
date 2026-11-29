@@ -1,0 +1,12 @@
+{
+  "_comment": "Copied from the DRIM specification; do not edit these files here. Update them from a spec release and record it here.",
+  "source": "https://github.com/waldur/drim-spec",
+  "version": "drim/v1beta1",
+  "commit": "af748af79789f6a906763079846196f44e6caec6",
+  "files": {
+    "manifest.schema.json": {
+      "from": "schemas/v1beta1/manifest.schema.json",
+      "sha256": "65f362a2bcc86e53bdae1cdee9ff5e0abee9454c431a3d750bd83c351401d07c"
+    }
+  }
+}
