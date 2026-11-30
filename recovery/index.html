@@ -1,0 +1,1025 @@
+
+<!doctype html>
+<html lang="en" class="no-js">
+  <head>
+    
+      <meta charset="utf-8">
+      <meta name="viewport" content="width=device-width,initial-scale=1">
+      
+      
+      
+        <link rel="canonical" href="https://waldur.github.io/waldur-drim-agent/recovery/">
+      
+      
+        <link rel="prev" href="../validation/">
+      
+      
+        <link rel="next" href="../offline-recovery/">
+      
+      
+        
+      
+      
+      
+      
+        
+        
+        
+          <link rel="icon" href="../assets/images/favicon.png">
+        
+      
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-materialx-10.1.8">
+    
+    
+      
+        <title>Recovery - DRIM disaster-recovery agent</title>
+      
+    
+    
+      <link rel="stylesheet" href="../assets/stylesheets/main.314bbef5.min.css">
+      
+        
+        <link rel="stylesheet" href="../assets/stylesheets/palette.a45159b5.min.css">
+      
+    
+    
+
+    
+
+    
+      
+    
+    
+      
+        
+        
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="stylesheet" href="https://fonts.googleapis.com/css?family=Roboto:300,300i,400,400i,700,700i%7CRoboto+Mono:400,400i,700,700i&display=fallback">
+        <style>:root{--md-text-font:"Roboto";--md-code-font:"Roboto Mono"}</style>
+      
+    
+    
+    <script>__md_scope=new URL("..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
+    
+      
+
+    
+    
+  </head>
+  
+  
+  
+  
+    
+    
+      
+    
+    
+    
+    
+    <body dir="ltr" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo" data-mx-topbar="glass">
+  
+    
+    <input class="md-toggle" data-md-toggle="drawer" type="checkbox" id="__drawer" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="toc" type="checkbox" id="__toc" autocomplete="off">
+    <input class="md-toggle" data-md-toggle="search" type="checkbox" id="__search" autocomplete="off">
+    <label class="md-overlay" for="__drawer"></label>
+    <label class="md-overlay" for="__toc"></label>
+    <div data-md-component="skip">
+      
+        
+        <a href="#recovery" class="md-skip">
+          Skip to content
+        </a>
+      
+    </div>
+    <div data-md-component="announce">
+      
+    </div>
+    
+    
+      
+
+  
+
+<header class="md-header md-header--shadow" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <a href=".." title="DRIM disaster-recovery agent" class="md-header__button md-logo" aria-label="DRIM disaster-recovery agent" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    <label class="md-header__button md-icon" for="__drawer">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v2H3zm0 5h18v2H3zm0 5h18v2H3z"/></svg>
+    </label>
+    <div class="md-header__title" data-md-component="header-title">
+      <div class="md-header__ellipsis">
+        <div class="md-header__topic">
+          <span class="md-ellipsis">
+            DRIM disaster-recovery agent
+          </span>
+        </div>
+        <div class="md-header__topic" data-md-component="header-topic">
+          <span class="md-ellipsis">
+            
+              Recovery
+            
+          </span>
+        </div>
+      </div>
+    </div>
+    
+      
+        <form class="md-header__option" data-md-component="palette">
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: light)" data-md-color-scheme="default" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to dark mode"  type="radio" name="__palette" id="__palette_0">
+    
+      <label class="md-header__button md-icon" title="Switch to dark mode" for="__palette_1" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a4 4 0 0 0-4 4 4 4 0 0 0 4 4 4 4 0 0 0 4-4 4 4 0 0 0-4-4m0 10a6 6 0 0 1-6-6 6 6 0 0 1 6-6 6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+    
+    
+    
+    <input class="md-option" data-md-color-media="(prefers-color-scheme: dark)" data-md-color-scheme="slate" data-md-color-primary="indigo" data-md-color-accent="indigo"  aria-label="Switch to light mode"  type="radio" name="__palette" id="__palette_1">
+    
+      <label class="md-header__button md-icon" title="Switch to light mode" for="__palette_0" hidden>
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 18c-.89 0-1.74-.2-2.5-.55C11.56 16.5 13 14.42 13 12s-1.44-4.5-3.5-5.45C10.26 6.2 11.11 6 12 6a6 6 0 0 1 6 6 6 6 0 0 1-6 6m8-9.31V4h-4.69L12 .69 8.69 4H4v4.69L.69 12 4 15.31V20h4.69L12 23.31 15.31 20H20v-4.69L23.31 12z"/></svg>
+      </label>
+    
+  
+</form>
+      
+    
+    
+      <script>var palette=__md_get("__palette");if(palette&&palette.color){if("(prefers-color-scheme)"===palette.color.media){var media=matchMedia("(prefers-color-scheme: light)"),input=document.querySelector(media.matches?"[data-md-color-media='(prefers-color-scheme: light)']":"[data-md-color-media='(prefers-color-scheme: dark)']");palette.color.media=input.getAttribute("data-md-color-media"),palette.color.scheme=input.getAttribute("data-md-color-scheme"),palette.color.primary=input.getAttribute("data-md-color-primary"),palette.color.accent=input.getAttribute("data-md-color-accent")}for(var[key,value]of Object.entries(palette.color))document.body.setAttribute("data-md-color-"+key,value)}</script>
+    
+    
+    
+      
+      
+        <label class="md-header__button md-icon" for="__search">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10.25 2a8.25 8.25 0 0 1 6.34 13.53l5.69 5.69a.749.749 0 0 1-.326 1.275.75.75 0 0 1-.734-.215l-5.69-5.69A8.25 8.25 0 1 1 10.25 2M3.5 10.25a6.75 6.75 0 1 0 13.5 0 6.75 6.75 0 0 0-13.5 0"/></svg>
+        </label>
+        <div class="md-search" data-md-component="search" role="dialog">
+  <label class="md-search__overlay" for="__search"></label>
+  <div class="md-search__inner" role="search">
+    <form class="md-search__form" name="search">
+      <input type="text" class="md-search__input" name="query" aria-label="Search" placeholder="Search" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" data-md-component="search-query" required>
+      <label class="md-search__icon md-icon" for="__search">
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M10.25 2a8.25 8.25 0 0 1 6.34 13.53l5.69 5.69a.749.749 0 0 1-.326 1.275.75.75 0 0 1-.734-.215l-5.69-5.69A8.25 8.25 0 1 1 10.25 2M3.5 10.25a6.75 6.75 0 1 0 13.5 0 6.75 6.75 0 0 0-13.5 0"/></svg>
+        
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M20 11v2H8l5.5 5.5-1.42 1.42L4.16 12l7.92-7.92L13.5 5.5 8 11z"/></svg>
+      </label>
+      <nav class="md-search__options" aria-label="Search">
+        
+        <button type="reset" class="md-search__icon md-icon" title="Clear" aria-label="Clear" tabindex="-1">
+          
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+        </button>
+      </nav>
+      
+    </form>
+    <div class="md-search__output">
+      <div class="md-search__scrollwrap" tabindex="0">
+        <div class="md-search-result" data-md-component="search-result">
+          <div class="md-search-result__meta">
+            Initializing search
+          </div>
+          <ol class="md-search-result__list" role="presentation"></ol>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+      
+    
+    
+      <div class="md-header__source">
+        <a href="https://github.com/waldur/waldur-drim-agent" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+      </div>
+    
+  </nav>
+  
+</header>
+    
+    <div class="md-container" data-md-component="container">
+      
+      
+        
+          
+        
+      
+      <main class="md-main" data-md-component="main">
+        <div class="md-main__inner md-grid">
+          
+            
+              
+              <div class="md-sidebar md-sidebar--primary" data-md-component="sidebar" data-md-type="navigation" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+
+
+<nav class="md-nav md-nav--primary" aria-label="Navigation" data-md-level="0">
+  <label class="md-nav__title" for="__drawer">
+    <a href=".." title="DRIM disaster-recovery agent" class="md-nav__button md-logo" aria-label="DRIM disaster-recovery agent" data-md-component="logo">
+      
+  
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
+
+    </a>
+    DRIM disaster-recovery agent
+  </label>
+  
+    <div class="md-nav__source">
+      <a href="https://github.com/waldur/waldur-drim-agent" title="Go to repository" class="md-source" data-md-component="source">
+  <div class="md-source__icon md-icon">
+    
+    <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512"><!--! Font Awesome Free 7.1.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2025 Fonticons, Inc.--><path d="M439.6 236.1 244 40.5c-5.4-5.5-12.8-8.5-20.4-8.5s-15 3-20.4 8.4L162.5 81l51.5 51.5c27.1-9.1 52.7 16.8 43.4 43.7l49.7 49.7c34.2-11.8 61.2 31 35.5 56.7-26.5 26.5-70.2-2.9-56-37.3L240.3 199v121.9c25.3 12.5 22.3 41.8 9.1 55-6.4 6.4-15.2 10.1-24.3 10.1s-17.8-3.6-24.3-10.1c-17.6-17.6-11.1-46.9 11.2-56v-123c-20.8-8.5-24.6-30.7-18.6-45L142.6 101 8.5 235.1C3 240.6 0 247.9 0 255.5s3 15 8.5 20.4l195.6 195.7c5.4 5.4 12.7 8.4 20.4 8.4s15-3 20.4-8.4l194.7-194.7c5.4-5.4 8.4-12.8 8.4-20.4s-3-15-8.4-20.4"/></svg>
+  </div>
+  <div class="md-source__repository">
+    GitHub
+  </div>
+</a>
+    </div>
+  
+  <ul class="md-nav__list">
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href=".." class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Overview
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../configuration/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Configuration
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../ceph-rbd/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ceph RBD
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../validation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Validation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+    
+  
+  
+  
+    <li class="md-nav__item md-nav__item--active">
+      
+      <input class="md-nav__toggle md-toggle" type="checkbox" id="__toc">
+      
+      
+        
+      
+      
+        <label class="md-nav__link md-nav__link--active" for="__toc">
+          
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recovery
+  
+
+    
+  </span>
+  
+  
+
+          <span class="md-nav__icon md-icon"></span>
+        </label>
+      
+      <a href="./" class="md-nav__link md-nav__link--active">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Recovery
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+      
+        
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc">
+      
+        <li class="md-nav__item">
+  <a href="#recovery-configuration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Recovery configuration
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-a-recovery-does" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What a recovery does
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#base-images-ceph-backed-glance-and-cinder" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Base images (Ceph-backed Glance and Cinder)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#gates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gates
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#failure-and-cleanup" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Failure and cleanup
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#schema" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Schema
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+      
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../offline-recovery/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Offline recovery
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+      
+      
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../failures/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Failures
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+    
+  </ul>
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+            
+              
+              <div class="md-sidebar md-sidebar--secondary" data-md-component="sidebar" data-md-type="toc" >
+                <div class="md-sidebar__scrollwrap">
+                  <div class="md-sidebar__inner">
+                    
+
+<nav class="md-nav md-nav--secondary" aria-label="Table of contents">
+  
+  
+  
+    
+  
+  
+    <label class="md-nav__title" for="__toc">
+      <span class="md-nav__icon md-icon"></span>
+      Table of contents
+    </label>
+    <ul class="md-nav__list" data-md-component="toc">
+      
+        <li class="md-nav__item">
+  <a href="#recovery-configuration" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Recovery configuration
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#what-a-recovery-does" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        What a recovery does
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#base-images-ceph-backed-glance-and-cinder" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Base images (Ceph-backed Glance and Cinder)
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#gates" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Gates
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#failure-and-cleanup" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Failure and cleanup
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
+  <a href="#schema" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Schema
+      
+    </span>
+  </a>
+  
+</li>
+      
+    </ul>
+  
+</nav>
+                  </div>
+                </div>
+              </div>
+            
+          
+          
+            <div class="md-content" data-md-component="content">
+              
+              <article class="md-content__inner md-typeset">
+                
+                  
+
+<h1 id="recovery">Recovery<a class="headerlink" href="#recovery" title="Permanent link">&para;</a></h1>
+<p>A <code>recover</code> operation restores a package revision into a DR profile's
+target and hands the system over, running (DRIM §8.3 <code>recovery</code> launch
+mode). The command names the revision (<code>parameters.revision</code>, with its
+<code>indexChecksum</code>) and the profile (<code>parameters.profile</code>, the profile's DRIM
+name). The package's own <code>manifest.yaml</code> says what to restore; the command's
+manifest adds the profiles and the gates (<code>spec.gates</code>, see Gates) as the DR
+policy had them when the recovery was requested.</p>
+<h2 id="recovery-configuration">Recovery configuration<a class="headerlink" href="#recovery-configuration" title="Permanent link">&para;</a></h2>
+<div class="highlight"><pre><span></span><code><span class="nt">recovery</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">targets</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">dr-site-frankfurt</span><span class="p">:</span><span class="w">          </span><span class="c1"># the profile's DRIM name (parameters.profile)</span>
+<span class="w">      </span><span class="nt">project_id</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">&lt;existing OpenStack project&gt;</span><span class="w">   </span><span class="c1"># or cloud: &lt;clouds.yaml entry scoped to it&gt;</span>
+<span class="w">      </span><span class="nt">external_network</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">public</span><span class="w">  </span><span class="c1"># optional: route the recreated subnets to it</span>
+<span class="w">      </span><span class="nt">networks</span><span class="p">:</span><span class="w">                 </span><span class="c1"># optional: attach to an existing network instead</span>
+<span class="w">        </span><span class="nt">backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">dr-backend</span><span class="w">     </span><span class="c1">#   manifest network -&gt; target network (name or id)</span>
+<span class="w">      </span><span class="nt">flavor_overrides</span><span class="p">:</span><span class="w">         </span><span class="c1"># optional: component -&gt; flavor</span>
+<span class="w">        </span><span class="nt">db-1</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">m1.xlarge</span>
+<span class="w">      </span><span class="nt">keep_on_failure</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span><span class="w">    </span><span class="c1"># keep what a failed or aborted run made</span>
+<span class="w">  </span><span class="c1"># The probe that checks startup gates from inside the target: an image with</span>
+<span class="w">  </span><span class="c1"># python3, bash, ssh and cloud-init, and a flavor for it. Required when the</span>
+<span class="w">  </span><span class="c1"># manifest has tcp or http startup gates.</span>
+<span class="w">  </span><span class="nt">probe_image</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">Rocky 9</span>
+<span class="w">  </span><span class="nt">probe_flavor</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">m1.small</span>
+<span class="w">  </span><span class="nt">boot_timeout</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">600</span><span class="w">             </span><span class="c1"># seconds a server has to boot</span>
+<span class="w">  </span><span class="nt">gate_poll_interval</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">15</span><span class="w">        </span><span class="c1"># 10-30: how often a waiting run re-reads the command</span>
+<span class="w">  </span><span class="nt">verify_first</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span><span class="w">           </span><span class="c1"># true: read every disk in full before anything is made</span>
+<span class="w">  </span><span class="nt">parallel_restores</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">4</span><span class="w">          </span><span class="c1"># default: parallel_disks</span>
+</code></pre></div>
+<p>Without <code>recovery</code>, or without a target for the command's profile, the
+operation fails with <code>precondition-failed</code> before anything is made. The
+agent's OpenStack account needs a role in the target project (or use
+<code>cloud</code>). The project's quotas are not touched.</p>
+<h2 id="what-a-recovery-does">What a recovery does<a class="headerlink" href="#what-a-recovery-does" title="Permanent link">&para;</a></h2>
+<ol>
+<li><strong>Package.</strong> <code>index.json</code> against <code>indexChecksum</code> and its own
+   <code>infosystemId</code> and <code>revision</code> against the ones asked for (a byte-identical
+   copy of another revision keeps the checksum, not its name), every small
+   artifact's size and SHA-256, every disk present. With <code>verify_first</code>,
+   every disk is also streamed through its compressed and raw SHA-256 here,
+   reading the package twice. A mismatch fails the operation with
+   <code>validation-failed</code> (the artifact in the event's detail) before anything
+   is made in the target, and before anyone is asked to clear a gate.
+   Without <code>verify_first</code> a corrupt disk is caught while it restores, and
+   what was made is torn down.</li>
+<li><strong>Gates <code>before-transfer</code>.</strong></li>
+<li><strong>Transfer.</strong> Each disk streams from the store into Glance, its SHA-256
+   checked on the way (§8.1), then a volume is made from each, named
+   <code>&lt;component&gt;-disk-&lt;n&gt;</code>.</li>
+<li><strong>Gates <code>after-restore</code>.</strong></li>
+<li><strong>Network.</strong> Each manifest network is recreated under its own name with
+   the captured CIDR and gateway, or with the profile's <code>subnet</code> for it
+   (<code>from-profile</code> addressing), or replaced by the target's mapped network.
+   Recreated subnets get a router to <code>external_network</code> when the target
+   names one; without it they are unrouted and routing is part of the
+   hand-over. Security groups are recreated under their own names with the
+   captured rules, ingress and egress, <code>remoteRef</code> mapped to the recreated
+   group and literal CIDRs mapped to the renumbered subnet where it moved.
+   Each interface gets a port at its captured address when that is free
+   and inside the subnet, else one from DHCP.</li>
+<li><strong>Boot.</strong> Servers, named after their components, boot level by level of
+   the <code>depends-on</code> graph, <code>bootOrder</code> breaking ties (§6.4); a cycle is
+   refused. Before a level boots, the startup gates on its edges must pass:
+   the probe VM (on every network, in a group every recovered port admits
+   while the run lasts) tries the gate's <code>target</code> (<code>tcp</code>: a connect;
+   <code>http</code>: any 2xx/3xx) until it answers. <code>from: &lt;component&gt;</code> is honoured
+   when that component boots in an earlier level: the probe then runs the
+   check there over SSH with the run's throwaway key, which only that
+   component's server is booted with. Otherwise, including <code>from:
+   dr-service</code>, the probe checks from itself. A gate that does not pass
+   within its <code>timeoutSeconds</code> (600 by default), or whose probe fails, fails
+   the recovery with <code>precondition-failed</code>, the dependent component in the
+   detail, and the dependent is never created (§6.4). <code>check: none</code> is
+   logged and not waited for; a <code>script</code> gate is refused up front.</li>
+<li><strong>Gates <code>before-level</code> and <code>before-applications</code> stop the boot.</strong> A
+   <code>before-level</code> gate with <code>level: n</code> stops once every component of levels
+   1 … n−1 has booted and passed its startup gates, before any level-n
+   component is created. Level 1 is the components that depend on nothing,
+   level n those whose deepest <code>depends-on</code> chain is n−1 long. A gate whose
+   level the manifest does not have stops after the last level, before the
+   <code>before-checks</code> gates, and the agent logs (and records in the summary)
+   that it did. The <code>before-applications</code> gates fall between two boot
+   phases (§9.6), decided by each component's <code>role</code> (<code>web</code>, <code>application</code>, <code>database</code>,
+   <code>storage</code>, <code>access</code>, <code>infrastructure</code>, <code>other</code>):</li>
+<li>first every component that is not <code>web</code> or <code>application</code> and whose
+      dependency closure (everything it depends on, transitively) holds
+      none: the databases, storage, a bastion over the database only;</li>
+<li>then the <code>before-applications</code> gates: a vault to unseal, a database
+      to check, before anything connects to it;</li>
+<li>then the <code>web</code> and <code>application</code> components and everything that
+      depends on them (a bastion over the web tier).</li>
+</ol>
+<p>Dependency order and startup gates hold within and across the phases: a
+   startup gate from an application component to a database still holds
+   the application until the database answers. Progress events say
+   <code>step: booting</code> while a level boots and <code>step: waiting</code> while a startup
+   gate waits. A manifest without any roles boots everything first and
+   opens the <code>before-applications</code> gates after the last component booted;
+   the agent logs a warning and the recovery's summary (and an offline
+   report) records "manifest has no component roles; before-applications
+   gates opened after every component booted". The agent does not run the
+   application checks of a recovery: the <code>before-applications</code> gate is
+   where people run or confirm them.</p>
+<p>Where a <code>before-level</code> gate and the <code>before-applications</code> gates fall
+   between the same two components, the <code>before-level</code> gate waits first.
+   A <code>before-level</code> gate also orders the boot: every component below its
+   level boots before any at or above it, phases included. Where that
+   would boot a component the applications do not need after an
+   application component, the <code>before-applications</code> gates cannot stop where
+   §9.6 puts them, and the recovery is refused before anything is made
+   (<code>precondition-failed</code>, <code>unsupported-operation</code>, the gate in the
+   detail).
+8. <strong>Gates <code>before-checks</code>, then <code>before-handover</code>.</strong> The agent runs no
+   application checks in a recovery, so the two follow each other once
+   everything is up (and after any gate that stops after the last level).
+9. <strong>Hand-over.</strong> The probe, its ports, the admit/control groups (taken off
+   the recovered ports first), the run's key and the images are deleted.
+   The recovered servers, volumes, ports, networks, router and security
+   groups stay, running, and keep their <code>drim-recovery &lt;operation&gt;</code>
+   description or <code>drim-operation</code> metadata as provenance. No floating IPs
+   are allocated and DNS is not changed: cut-over is manual (§8.3).</p>
+<h2 id="base-images-ceph-backed-glance-and-cinder">Base images (Ceph-backed Glance and Cinder)<a class="headerlink" href="#base-images-ceph-backed-glance-and-cinder" title="Permanent link">&para;</a></h2>
+<p>Each disk is restored through a Glance image, and a volume is made from it.
+Where Glance and Cinder share a Ceph cluster, that volume is a copy-on-write
+<strong>clone</strong> of the image, so Glance refuses to delete the image (409) for as
+long as the volume exists. Cinder has no API to flatten a volume, nor to
+write a volume without an image, so the agent cannot avoid this from the
+outside. At hand-over it therefore:</p>
+<ul>
+<li>deletes every image it can: on other backends, or where the deployment
+  flattens clones, nothing is left;</li>
+<li>keeps an image Glance refuses to delete as part of the recovered system:
+  renamed <code>&lt;component&gt;-disk-&lt;n&gt;-base</code> (beside the volume
+  <code>&lt;component&gt;-disk-&lt;n&gt;</code>), tagged <code>drim-base</code>, private to the target project,
+  and listed in the recovery's summary (<code>baseImages</code>, in the agent log and
+  in an offline run's report). This is expected, not an error, and logged
+  at INFO.</li>
+</ul>
+<p>The trade-off: a base image costs no space of its own (the clone shares its
+data), but it stays until its volume is flattened (<code>rbd flatten</code>, by the
+cloud's operators) or deleted. Then delete it:</p>
+<div class="highlight"><pre><span></span><code>waldur-drim-agent<span class="w"> </span>offline<span class="w"> </span>cleanup-bases<span class="w"> </span>-c<span class="w"> </span>drim-agent.yaml<span class="w"> </span>--target<span class="w"> </span>&lt;profile&gt;
+</code></pre></div>
+<p>which deletes every <code>drim-base</code> image of the target project no volume clones
+from any more, and lists those still in use (exit 1 while any is left).</p>
+<h2 id="gates">Gates<a class="headerlink" href="#gates" title="Permanent link">&para;</a></h2>
+<p>The manifest's <code>spec.gates</code> lists the gates of every operation (§9.6):</p>
+<div class="highlight"><pre><span></span><code><span class="nt">spec</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">gates</span><span class="p">:</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt">id</span><span class="p">:</span><span class="w"> </span><span class="nv">3f2a…</span><span class="p p-Indicator">,</span><span class="nt"> operation</span><span class="p">:</span><span class="w"> </span><span class="nv">recover</span><span class="p p-Indicator">,</span><span class="nt"> position</span><span class="p">:</span><span class="w"> </span><span class="nv">before-transfer</span><span class="p p-Indicator">,</span><span class="nt"> kind</span><span class="p">:</span><span class="w"> </span><span class="nv">approval</span><span class="p p-Indicator">,</span>
+<span class="nt">       title</span><span class="p">:</span><span class="w"> </span><span class="nv">Cross-border release</span><span class="p p-Indicator">,</span><span class="nt"> approvalsRequired</span><span class="p">:</span><span class="w"> </span><span class="nv">2</span><span class="p p-Indicator">,</span><span class="nt"> timeoutSeconds</span><span class="p">:</span><span class="w"> </span><span class="nv">86400</span><span class="p p-Indicator">}</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt">id</span><span class="p">:</span><span class="w"> </span><span class="nv">9c1d…</span><span class="p p-Indicator">,</span><span class="nt"> operation</span><span class="p">:</span><span class="w"> </span><span class="nv">recover</span><span class="p p-Indicator">,</span><span class="nt"> position</span><span class="p">:</span><span class="w"> </span><span class="nv">before-level</span><span class="p p-Indicator">,</span><span class="nt"> level</span><span class="p">:</span><span class="w"> </span><span class="nv">2</span><span class="p p-Indicator">,</span><span class="nt"> kind</span><span class="p">:</span><span class="w"> </span><span class="nv">secret</span><span class="p p-Indicator">,</span>
+<span class="nt">       title</span><span class="p">:</span><span class="w"> </span><span class="nv">Unseal the vault</span><span class="p p-Indicator">,</span><span class="nt"> secrets</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="nv">vault-unseal</span><span class="p p-Indicator">],</span><span class="nt"> confirmationsRequired</span><span class="p">:</span><span class="w"> </span><span class="nv">3</span><span class="p p-Indicator">}</span>
+<span class="w">    </span><span class="p p-Indicator">-</span><span class="w"> </span><span class="p p-Indicator">{</span><span class="nt">id</span><span class="p">:</span><span class="w"> </span><span class="nv">41aa…</span><span class="p p-Indicator">,</span><span class="nt"> operation</span><span class="p">:</span><span class="w"> </span><span class="nv">validate</span><span class="p p-Indicator">,</span><span class="nt"> position</span><span class="p">:</span><span class="w"> </span><span class="nv">before-teardown</span><span class="p p-Indicator">,</span><span class="nt"> kind</span><span class="p">:</span><span class="w"> </span><span class="nv">manual</span><span class="p p-Indicator">,</span>
+<span class="nt">       title</span><span class="p">:</span><span class="w"> </span><span class="nv">Inspect the clone</span><span class="p p-Indicator">,</span><span class="nt"> timeoutSeconds</span><span class="p">:</span><span class="w"> </span><span class="nv">3600</span><span class="p p-Indicator">}</span>
+</code></pre></div>
+<p>An operation reads only its own gates. The earlier form, <code>spec.recovery.gates</code>
+without <code>operation</code>, is read as <code>recover</code> gates when <code>spec.gates</code> is absent.
+The positions:</p>
+<table>
+<thead>
+<tr>
+<th>Position</th>
+<th><code>recover</code></th>
+<th><code>validate</code></th>
+<th>Stops</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>before-transfer</code></td>
+<td>✓</td>
+<td>✓</td>
+<td>before the disks are moved (in a validation, before the tenant is made)</td>
+</tr>
+<tr>
+<td><code>after-restore</code></td>
+<td>✓</td>
+<td>✓</td>
+<td>volumes made, nothing booted</td>
+</tr>
+<tr>
+<td><code>before-level</code> + <code>level</code> (≥ 2)</td>
+<td>✓</td>
+<td>✓</td>
+<td>before boot level <code>level</code></td>
+</tr>
+<tr>
+<td><code>before-applications</code></td>
+<td>✓</td>
+<td>✓</td>
+<td>between the infrastructure and the applications</td>
+</tr>
+<tr>
+<td><code>before-checks</code></td>
+<td>✓</td>
+<td>✓</td>
+<td>everything booted; in a validation before the in-guest checks</td>
+</tr>
+<tr>
+<td><code>before-handover</code></td>
+<td>✓</td>
+<td>—</td>
+<td>before the recovery hands over</td>
+</tr>
+<tr>
+<td><code>before-teardown</code></td>
+<td>—</td>
+<td>✓</td>
+<td>before the validation's tenant is deleted</td>
+</tr>
+</tbody>
+</table>
+<p>A gate of the operation at a position it does not have (or <code>failback</code>'s
+<code>before-freeze</code>, <code>before-switchover</code>, <code>before-decommission</code>) refuses the
+operation before anything is made: <code>failed</code>, <code>precondition-failed</code>, cause
+<code>unsupported-operation</code>, the gate in the detail. A malformed gate (no id, a
+<code>before-level</code> without an integer <code>level</code> of 2 or more) is <code>schema-invalid</code>.
+This agent does not implement <code>failback</code>: a <code>failback</code> command fails the same
+way, <code>unsupported-operation</code>.</p>
+<p>At each position, each of the operation's gates there, in list order:</p>
+<ol>
+<li>the agent posts <code>state-changed</code> <code>{state: WAITING_INPUT, instructionsRef:
+   manifest:gates/&lt;id&gt;}</code>; Waldur opens the gate and people approve, confirm
+   or complete it there;</li>
+<li>every <code>gate_poll_interval</code> seconds the agent re-reads the command and
+   finds the gate in its <code>gates</code> section:</li>
+<li><code>cleared</code>: it posts <code>state-changed</code> <code>{state: RUNNING}</code> and goes on;</li>
+<li><code>timed-out</code> (or the operation already ended): Waldur has failed the
+     operation with <code>input-timeout</code>; the agent stops, posts nothing more,
+     and tears down;</li>
+<li><code>parameters.abortRequested</code>: it tears down and posts <code>aborted</code>.</li>
+</ol>
+<p>If Waldur shows neither for <code>timeoutSeconds</code> plus ten minutes, the agent
+fails the operation itself with <code>input-timeout</code>. A validation waits the
+same way (<code>validation.gate_poll_interval</code>), and deletes its tenant on every
+way out: cleared, timed out or aborted at a gate. A validation's level
+durations leave out the time spent waiting at gates; <code>cloneSeconds</code> does not. A secret gate is just
+another wait: custodians act on the target and confirm in Waldur; no secret
+value passes through the agent or Waldur.</p>
+<p>The events of a recovery with an approval gate before the transfer and a
+manual step before the hand-over:</p>
+<div class="highlight"><pre><span></span><code>accepted
+started              stage=restore
+progress             stage=verify   artifact=…, step=reading
+state-changed        WAITING_INPUT  instructionsRef=manifest:gates/&lt;approval&gt;
+state-changed        RUNNING
+progress             stage=restore  component, artifact, step=preparing|reading|stored, bytes, items
+progress             stage=verify   component=&lt;dependent&gt;, items   (while a startup gate waits)
+progress             stage=restore  itemsDone/itemsTotal (servers up)
+state-changed        WAITING_INPUT  instructionsRef=manifest:gates/&lt;manual&gt;
+state-changed        RUNNING
+progress             stage=cleanup  (hand-over)
+progress             stage=restore  step=finalizing, itemsDone/itemsTotal = components recovered
+completed
+</code></pre></div>
+<h2 id="failure-and-cleanup">Failure and cleanup<a class="headerlink" href="#failure-and-cleanup" title="Permanent link">&para;</a></h2>
+<p>A recovery that fails or is aborted before the hand-over deletes what it
+made (servers, ports, volumes, images, groups, router, networks, key),
+unless the target sets <code>keep_on_failure: true</code>. Networks a target maps are
+never deleted. A recovery the agent finds interrupted (<code>RUNNING</code> or
+<code>WAITING_INPUT</code> when it starts) is cleaned up the same way, by its markers
+in the target project, and reported failed.</p>
+<h2 id="schema">Schema<a class="headerlink" href="#schema" title="Permanent link">&para;</a></h2>
+<p>Packages backed up from a policy with gates carry <code>spec.gates</code> (older ones
+<code>spec.recovery</code>) in their manifest, and each package ships the schema at
+<code>schema_path</code>. By default that is the copy of the
+<a href="https://github.com/waldur/drim-spec">DRIM specification's</a> <code>drim/v1beta1</code>
+manifest schema bundled with the agent (<code>waldur_drim_agent/spec/</code>, pinned in
+<code>SPEC.json</code>), which defines <code>spec.gates</code> (<code>$defs.gate</code>). Pointing
+<code>schema_path</code> at an older schema makes <code>spec</code> refuse the extra property, and a
+validation's <code>manifest-schema</code> check of such a package fails.</p>
+
+
+
+
+
+
+
+
+
+
+
+
+                
+              </article>
+            </div>
+          
+          
+<script>var target=document.getElementById(location.hash.slice(1));target&&target.name&&(target.checked=target.name.startsWith("__tabbed_"))</script>
+        </div>
+          <div class="md-top" data-md-component="top" hidden>
+  <div class="md-top__center">
+    <button type="button" class="md-top__button md-top__button--main" data-md-action="top">
+      
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M13 20h-2V8l-5.5 5.5-1.42-1.42L12 4.16l7.92 7.92-1.42 1.42L13 8z"/></svg>
+      <span>Back to top</span>
+    </button>
+    
+      
+      
+      <label class="md-top__button md-top__side md-top__side--nav" for="__drawer" >
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-panel-left" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></svg>
+      </label>
+    
+    
+      
+      
+      <label class="md-top__button md-top__side md-top__side--toc" for="__toc" >
+        <svg xmlns="http://www.w3.org/2000/svg" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" class="lucide lucide-panel-right" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></svg>
+      </label>
+    
+  </div>
+</div>
+      </main>
+      
+        <footer class="md-footer">
+  
+  <div class="md-footer-meta md-typeset">
+    <div class="md-footer-meta__inner md-grid">
+      <div class="md-copyright">
+  
+  
+    Made with
+    <a href="https://jaywhj.github.io/mkdocs-materialx/" target="_blank" rel="noopener">
+      MaterialX
+    </a>
+  
+</div>
+      
+    </div>
+  </div>
+</footer>
+      
+    </div>
+    <div class="md-dialog" data-md-component="dialog">
+      <div class="md-dialog__inner md-typeset"></div>
+    </div>
+    
+    
+    
+      
+      
+      <script id="__config" type="application/json">{"annotate": null, "base": "..", "code": null, "features": ["navigation.sections", "toc.follow", "content.code.copy"], "search": "../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "code.collapse": "Collapse", "code.download": "Download", "code.expand": "Expand remaining # lines", "code.select": "Toggle line selection", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
+    
+    
+      <script src="../assets/javascripts/bundle.fc193f93.min.js"></script>
+      
+    
+  </body>
+</html>
