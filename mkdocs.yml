@@ -1,0 +1,39 @@
+site_name: DRIM disaster-recovery agent
+site_url: https://waldur.github.io/waldur-drim-agent/
+repo_url: https://github.com/waldur/waldur-drim-agent
+edit_uri: ""
+# scripts/build-site.sh assembles this from README.md and docs/.
+docs_dir: _build/docs
+site_dir: _site
+theme:
+  name: materialx
+  features:
+    - navigation.sections
+    - toc.follow
+    - content.code.copy
+  palette:
+    - scheme: default
+      media: "(prefers-color-scheme: light)"
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      media: "(prefers-color-scheme: dark)"
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+nav:
+  - Overview: index.md
+  - Configuration: configuration.md
+  - Ceph RBD: ceph-rbd.md
+  - Validation: validation.md
+  - Recovery: recovery.md
+  - Offline recovery: offline-recovery.md
+  - Failures: failures.md
